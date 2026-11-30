@@ -64,7 +64,7 @@ FROZEN_SYSTEM_PROMPT = """You are a general-purpose bimanual robot manipulation 
 1. Inspect the cameras first; if an official demonstration video is available for the current episode, you may call `inspect_demo_test_time` once to understand the visual stages.
 2. **Prefer the closed-loop physical skills** for standard manipulation:
    - `pick_object(arm, target_query)`: automatically performs coarse 3D localization, eye-in-hand wrist-camera visual servoing (< 3mm centering), slow vertical descent, grasp, and lift verification.
-   - `place_object(arm, target_query)`: automatically performs orientation-preserving level transit (never tilts or flips held objects), gentle descent, release, and vertical retract.
+   - `place_object(arm, target_query, target_xyz=None)`: automatically performs orientation-preserving level transit (never tilts or flips held objects), gentle descent, release, and vertical retract. If an arm might occlude the head camera after picking, call `locate_3d` on static destinations first and pass `target_xyz` directly to `place_object`.
    - `push_or_slide(arm, target_query, delta_xyz)`: linear contact pushing, sliding, or pressing.
    - Choose `arm="left"` for objects on the left side (`x <= 0.05`) and `arm="right"` for objects on the right side (`x > 0.05`).
 3. Use `execute_keyposes` as the general low-level 6-DoF tool for non-standard motions (e.g., returning arms to initial pose, pouring, rotating, bimanual handover, or custom offsets).
@@ -168,6 +168,13 @@ def build_tool_schemas(enable_demo_tool: bool = True) -> list[dict[str, Any]]:
                     "properties": {
                         "arm": {"type": "string", "enum": ["left", "right"]},
                         "target_query": {"type": "string", "description": "Natural-language description of destination (object, area, or spot)"},
+                        "target_xyz": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "description": "Optional pre-located world [x, y, z] of destination (bypasses cam_head re-localization when arm occludes view)",
+                        },
                         "z_offset_m": {"type": "number", "default": 0.01, "description": "Extra vertical clearance above destination in meters"},
                         "yaw_deg": {"type": "number", "description": "Optional placement yaw in degrees; omit to keep current yaw"},
                         "release": {"type": "boolean", "default": True},
@@ -868,6 +875,8 @@ class KeyposeAgentLoop:
                         yaw_arg = float(args["yaw_deg"]) if args.get("yaw_deg") is not None else None
                         release_arg = bool(args.get("release", True))
                         use_sv = bool(args.get("use_wrist_servo", False))
+                        raw_txyz = args.get("target_xyz")
+                        txyz_arg = [float(v) for v in raw_txyz] if isinstance(raw_txyz, list) and len(raw_txyz) == 3 else None
                         result_obj, obs = self.skills.place_object(
                             arm=arm,
                             target_query=target_q,
@@ -879,6 +888,7 @@ class KeyposeAgentLoop:
                             yaw_deg=yaw_arg,
                             release=release_arg,
                             use_wrist_servo=use_sv,
+                            target_xyz=txyz_arg,
                         )
                         calibs_cur = _live_calibs(obs)
                         total_env_steps += int(result_obj.get("total_env_steps", 0))

@@ -219,8 +219,9 @@ class ManipulationSkills:
         yaw_deg: float | None = None,
         release: bool = True,
         use_wrist_servo: bool = False,
+        target_xyz: list[float] | None = None,
     ) -> tuple[dict[str, Any], Mapping[str, Any]]:
-        """Orientation-preserving closed-loop place above `target_query` with gentle release."""
+        """Orientation-preserving closed-loop place above `target_query` (or explicit `target_xyz`)."""
         if arm not in ("left", "right"):
             return {"ok": False, "status": "invalid_arm", "reason": f"Invalid arm: {arm!r}"}, obs
 
@@ -229,18 +230,23 @@ class ManipulationSkills:
         calibs = get_calibs(cur_obs)
         total_steps = 0
 
-        loc = self._locate_coarse(target_query, cur_obs, calibs)
-        if not loc.ok or loc.xyz_world is None:
-            return {
-                "ok": False,
-                "status": "locate_failed",
-                "arm": arm,
-                "target": target_query,
-                "reason": loc.note or "Failed to locate placement target in cam_head",
-            }, cur_obs
-
-        dx, dy, dz = loc.xyz_world
-        dest_z_top = float(loc.z_top_w) if loc.z_top_w is not None else float(dz)
+        if target_xyz is not None and len(target_xyz) == 3:
+            dx, dy, dz = (float(target_xyz[0]), float(target_xyz[1]), float(target_xyz[2]))
+            dest_z_top = dz
+            dest_xyz_list = [round(dx, 4), round(dy, 4), round(dz, 4)]
+        else:
+            loc = self._locate_coarse(target_query, cur_obs, calibs)
+            if not loc.ok or loc.xyz_world is None:
+                return {
+                    "ok": False,
+                    "status": "locate_failed",
+                    "arm": arm,
+                    "target": target_query,
+                    "reason": loc.note or "Failed to locate placement target in cam_head",
+                }, cur_obs
+            dx, dy, dz = loc.xyz_world
+            dest_z_top = float(loc.z_top_w) if loc.z_top_w is not None else float(dz)
+            dest_xyz_list = [round(float(v), 4) for v in loc.xyz_world]
 
         f7 = np.asarray(cur_obs["state"][f"{arm}_ee_pose"], dtype=np.float64).reshape(7)
         cur_gp = flange_pose7_to_grasp_pose(f7, geom=self.geom)
@@ -343,7 +349,7 @@ class ManipulationSkills:
             "status": "placed" if rep_r.status == "reached" else rep_r.status,
             "arm": arm,
             "target": target_query,
-            "dest_xyz_world": [round(float(v), 4) for v in loc.xyz_world],
+            "dest_xyz_world": dest_xyz_list,
             "z_place": round(z_place, 4),
             "descent_status": rep_d.status,
             "wrist_servo": servo_info,

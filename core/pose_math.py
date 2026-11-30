@@ -41,8 +41,8 @@ class EmbodimentGeometry:
         (0.0, 0.0, 1.0),
     )
     # X5A.urdf kinematic chain (0.264 + 0.245 + 0.068 + 0.029 = 0.606 m shoulder->flange)
-    max_flange_reach_m: float = 0.62
-    max_grasp_reach_m: float = 0.72
+    max_flange_reach_m: float = 0.66
+    max_grasp_reach_m: float = 0.74
     min_world_z_m: float = 0.68
     max_world_z_m: float = 1.50
     min_bimanual_tcp_clearance_m: float = 0.04
