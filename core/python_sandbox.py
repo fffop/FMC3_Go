@@ -19,6 +19,7 @@ import itertools
 import json
 import math
 import statistics
+import sys
 import traceback
 from contextlib import redirect_stdout
 from dataclasses import dataclass, field
@@ -178,6 +179,7 @@ class RobotCellProxy:
         step_fn: Callable[[dict[str, Any]], Mapping[str, Any]],
         is_done_fn: Callable[[], bool],
         calibs_fn: Callable[[Mapping[str, Any]], Mapping[str, CameraCalibration]],
+        real_stdout: Any = None,
     ) -> None:
         self._executor = executor
         self._vision = vision
@@ -188,6 +190,7 @@ class RobotCellProxy:
         self._step_fn = step_fn
         self._is_done_fn = is_done_fn
         self._calibs_fn = calibs_fn
+        self._real_stdout = real_stdout
         self._total_env_steps = 0
         self._had_motion = False
         self._motion_calls = 0
@@ -202,7 +205,16 @@ class RobotCellProxy:
             raise RuntimeError(f"Exceeded max motion calls ({_MAX_MOTION_CALLS_PER_CELL}) in a single Python cell")
 
     def _tracked_step(self, action: dict[str, Any]) -> Mapping[str, Any]:
-        self._obs = self._step_fn(action)
+        # Temporarily restore real stdout so simulator step progress bars never pollute cell stdout
+        if self._real_stdout is not None:
+            saved = sys.stdout
+            sys.stdout = self._real_stdout
+            try:
+                self._obs = self._step_fn(action)
+            finally:
+                sys.stdout = saved
+        else:
+            self._obs = self._step_fn(action)
         return self._obs
 
     # ---- State Primitives ----
@@ -410,6 +422,7 @@ class RobotCellProxy:
         self,
         arm: str,
         target_query: str,
+        approx_xyz: list[float] | None = None,
         yaw_deg: float | None = None,
         grasp_z_offset_m: float = 0.0,
         use_wrist_servo: bool = True,
@@ -426,6 +439,7 @@ class RobotCellProxy:
             yaw_deg=yaw_deg,
             grasp_z_offset_m=float(grasp_z_offset_m),
             use_wrist_servo=bool(use_wrist_servo),
+            approx_xyz=approx_xyz,
         )
         self._total_env_steps += int(res.get("total_env_steps", 0))
         return res
@@ -517,6 +531,7 @@ class PythonCellSandbox:
             )
 
         get_calibs = calibs_fn or (lambda o: build_arx_x5_calibrations(o))  # type: ignore[arg-type]
+        real_stdout = sys.stdout
         proxy = RobotCellProxy(
             executor=executor,
             vision=vision,
@@ -527,6 +542,7 @@ class PythonCellSandbox:
             step_fn=step_fn,
             is_done_fn=is_done_fn,
             calibs_fn=get_calibs,
+            real_stdout=real_stdout,
         )
         self._ns["robot"] = proxy
         # Keep sandbox `memory` dict synced with EpisodeMemory scratchpad

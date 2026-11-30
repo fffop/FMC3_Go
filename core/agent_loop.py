@@ -68,7 +68,7 @@ FROZEN_SYSTEM_PROMPT = """You are a general-purpose bimanual robot manipulation 
    - Inside `run_python(code)`, you have a persistent per-episode Python environment with `np`, `math`, `memory` (dict), and `robot`:
      - **State**: `robot.state()`, `robot.tcp_pose(arm)`, `robot.gripper_width(arm)`, `robot.is_holding(arm)`, `robot.workspace_bounds()`, `robot.is_done()`
      - **Perception & Triangulation**: `robot.locate(query)`, `robot.active_measure(arm, target_query, approx_xyz=None)` (calibrated head+wrist ray triangulation for millimeter 3D accuracy), `robot.pixel_ray(view, u, v)`, `robot.triangulate(rays)`, `robot.snapshot(view="all")`
-     - **Closed-loop Skills**: `robot.pick(arm, target_query, yaw_deg=None, grasp_z_offset_m=0.0, use_wrist_servo=True)`, `robot.place(arm, target_query, target_xyz=None, z_offset_m=0.01, yaw_deg=None, release=True, use_wrist_servo=False)`, `robot.push(arm, target_query, delta_xyz)`
+     - **Closed-loop Skills**: `robot.pick(arm, target_query, approx_xyz=None, yaw_deg=None, grasp_z_offset_m=0.0, use_wrist_servo=True)`, `robot.place(arm, target_query, target_xyz=None, z_offset_m=0.01, yaw_deg=None, release=True, use_wrist_servo=False)`, `robot.push(arm, target_query, delta_xyz)` (prefer `robot.place` over raw `move_to` when placing held objects so orientation & bottom clearance are preserved automatically)
      - **Atomic Motion**: `robot.move_to(arm, x=..., y=..., z=..., pitch_deg=..., roll_deg=..., yaw_deg=..., gripper=..., mode="joint"|"cartesian", speed="normal"|"slow")`, `robot.set_gripper(arm, width)`, `robot.look_at(arm, x, y, z=None)`, `robot.move_keyposes(keyposes)`
    - Batch coherent multi-step stages (e.g., locate -> pick -> verify `res["ok"]` -> retry once with adjusted offset if missed -> place -> store state in `memory`) in a single Python cell and `print(...)` concise status.
 4. You may also invoke `pick_object`, `place_object`, `push_or_slide`, `active_measure`, `locate_3d`, `crop_zoom`, `execute_keyposes`, or `episode_memory` directly as standalone tools.
@@ -155,6 +155,13 @@ def build_tool_schemas(enable_demo_tool: bool = True) -> list[dict[str, Any]]:
                     "properties": {
                         "arm": {"type": "string", "enum": ["left", "right"]},
                         "target_query": {"type": "string", "description": "Natural-language description of the object to pick"},
+                        "approx_xyz": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "description": "Optional pre-measured world [x, y, z] (e.g. from active_measure) to skip coarse monocular locate",
+                        },
                         "yaw_deg": {"type": "number", "description": "Optional explicit top-down grasp yaw in degrees; omit to use synthesized antipodal yaw"},
                         "grasp_z_offset_m": {"type": "number", "default": 0.0, "description": "Optional vertical adjustment in meters (negative = grasp lower)"},
                         "use_wrist_servo": {"type": "boolean", "default": True},
@@ -892,6 +899,8 @@ class KeyposeAgentLoop:
                         yaw_arg = float(args["yaw_deg"]) if args.get("yaw_deg") is not None else None
                         z_off = float(args.get("grasp_z_offset_m", 0.0))
                         use_sv = bool(args.get("use_wrist_servo", True))
+                        raw_axyz = args.get("approx_xyz")
+                        axyz_arg = [float(v) for v in raw_axyz] if isinstance(raw_axyz, list) and len(raw_axyz) == 3 else None
                         result_obj, obs = self.skills.pick_object(
                             arm=arm,
                             target_query=target_q,
@@ -902,6 +911,7 @@ class KeyposeAgentLoop:
                             yaw_deg=yaw_arg,
                             grasp_z_offset_m=z_off,
                             use_wrist_servo=use_sv,
+                            approx_xyz=axyz_arg,
                         )
                         calibs_cur = _live_calibs(obs)
                         total_env_steps += int(result_obj.get("total_env_steps", 0))

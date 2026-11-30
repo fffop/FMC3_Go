@@ -158,8 +158,9 @@ class ManipulationSkills:
         yaw_deg: float | None = None,
         grasp_z_offset_m: float = 0.0,
         use_wrist_servo: bool = True,
+        approx_xyz: list[float] | None = None,
     ) -> tuple[dict[str, Any], Mapping[str, Any]]:
-        """Coarse-to-fine closed-loop pick with eye-in-hand wrist centering & lift verification."""
+        """Coarse-to-fine closed-loop pick with eye-in-hand wrist centering, triangulation & lift verification."""
         if arm not in ("left", "right"):
             return {"ok": False, "status": "invalid_arm", "reason": f"Invalid arm: {arm!r}"}, obs
 
@@ -168,20 +169,28 @@ class ManipulationSkills:
         calibs = get_calibs(cur_obs)
         total_steps = 0
 
-        # 1. Coarse 3D localization from cam_head
-        loc = self._locate_coarse(target_query, cur_obs, calibs)
-        if not loc.ok or loc.xyz_world is None:
-            return {
-                "ok": False,
-                "status": "locate_failed",
-                "arm": arm,
-                "target": target_query,
-                "reason": loc.note or "Failed to locate target in cam_head",
-            }, cur_obs
+        # 1. Coarse 3D localization (or use caller-provided approx_xyz e.g. from active_measure)
+        loc = None
+        if approx_xyz is not None and len(approx_xyz) == 3:
+            x0, y0, z0 = (float(approx_xyz[0]), float(approx_xyz[1]), float(approx_xyz[2]))
+            z_top = z0 + self.cfg.top_rim_inset_m
+            use_yaw = float(yaw_deg) if yaw_deg is not None else 0.0
+            coarse_xyz_list = [round(x0, 4), round(y0, 4), round(z0, 4)]
+        else:
+            loc = self._locate_coarse(target_query, cur_obs, calibs)
+            if not loc.ok or loc.xyz_world is None:
+                return {
+                    "ok": False,
+                    "status": "locate_failed",
+                    "arm": arm,
+                    "target": target_query,
+                    "reason": loc.note or "Failed to locate target in cam_head",
+                }, cur_obs
+            x0, y0, z0 = loc.xyz_world
+            z_top = float(loc.z_top_w) if loc.z_top_w is not None else float(z0)
+            use_yaw = float(yaw_deg) if yaw_deg is not None else float(loc.recommended_grasp_yaw_deg or 0.0)
+            coarse_xyz_list = [round(float(v), 4) for v in loc.xyz_world]
 
-        x0, y0, z0 = loc.xyz_world
-        z_top = float(loc.z_top_w) if loc.z_top_w is not None else float(z0)
-        use_yaw = float(yaw_deg) if yaw_deg is not None else float(loc.recommended_grasp_yaw_deg or 0.0)
         z_grasp = max(
             self.geom.table_z_w + self.cfg.min_table_clearance_m,
             min(z_top - self.cfg.top_rim_inset_m, float(z0)) + float(grasp_z_offset_m),
@@ -221,7 +230,7 @@ class ManipulationSkills:
         # and fuse with head-camera ray for calibrated two-view 3D triangulation.
         head_ray_w: tuple[np.ndarray, np.ndarray] | None = None
         head_calib = calibs.get("cam_head")
-        if head_calib is not None and getattr(loc, "point_norm_yx", None) is not None:
+        if head_calib is not None and loc is not None and getattr(loc, "point_norm_yx", None) is not None:
             u_h, v_h = norm_yx_to_pixel_uv(loc.point_norm_yx, head_calib.width, head_calib.height)
             head_ray_w = pixel_to_world_ray(u_h, v_h, head_calib)
 
@@ -238,7 +247,51 @@ class ManipulationSkills:
                 head_ray_w=head_ray_w,
             )
             total_steps += s_res.total_env_steps
+            # If target was cropped out of close-up wrist FOV, step up to widen FOV and retry once
+            if (
+                not s_res.ok
+                and "not visible" in s_res.note
+                and not (is_done_fn is not None and is_done_fn())
+            ):
+                z_wider, _ = self._find_reachable_clearance_pose(
+                    arm, x0, y0, z_hover + 0.06, z_hover + 0.02, use_yaw, cur_obs
+                )
+                if z_wider > z_hover + 0.015:
+                    kp_up = KeyposeStep(
+                        left={"z": z_wider} if arm == "left" else None,
+                        right={"z": z_wider} if arm == "right" else None,
+                        mode="cartesian",
+                        speed="normal",
+                    )
+                    rep_up, cur_obs = self._run_kps([kp_up], cur_obs, step_fn, is_done_fn)
+                    total_steps += rep_up.total_env_steps
+                    if rep_up.status == "reached":
+                        z_hover = z_wider
+                        s_res, cur_obs = self.servo.center_over_target(
+                            arm=arm,
+                            target_query=target_query,
+                            z_plane_w=0.5 * (z_grasp + z_top),
+                            obs=cur_obs,
+                            step_fn=step_fn,
+                            is_done_fn=is_done_fn,
+                            calibs_fn=get_calibs,
+                            head_ray_w=head_ray_w,
+                        )
+                        total_steps += s_res.total_env_steps
+
             servo_info = s_res.as_dict()
+            # Fuse high-confidence calibrated two-view triangulated Z into z_grasp
+            if (
+                approx_xyz is None
+                and s_res.triangulated_xyz_w is not None
+                and s_res.triangulated_residual_m is not None
+                and s_res.triangulated_residual_m <= 0.02
+            ):
+                tri_z = float(s_res.triangulated_xyz_w[2])
+                z_grasp = max(
+                    self.geom.table_z_w + self.cfg.min_table_clearance_m,
+                    tri_z + float(grasp_z_offset_m),
+                )
 
         # 4. Slow straight-line Cartesian descent -> close -> dwell -> vertical lift
         kp_desc = KeyposeStep(
@@ -278,7 +331,7 @@ class ManipulationSkills:
             "status": "picked" if picked_ok else ("grasp_missed" if contact == "closed_empty" else rep_g.status),
             "arm": arm,
             "target": target_query,
-            "coarse_xyz_world": [round(float(v), 4) for v in loc.xyz_world],
+            "coarse_xyz_world": coarse_xyz_list,
             "z_grasp": round(z_grasp, 4),
             "yaw_deg": round(use_yaw, 1),
             "wrist_servo": servo_info,
