@@ -92,7 +92,31 @@ def test_cylinder_grasps_mid_body_and_avoids_flanking_obstacles() -> None:
     assert abs(cand_clutter.yaw_deg) >= 60.0, cand_clutter
 
 
+def test_tapered_frustum_rejects_narrow_top_rim_via_3d_normals() -> None:
+    """A tapered cone/frustum (narrower at top with upward-sloped rim) must be grasped at mid-body."""
+    thetas = np.linspace(0.0, 2.0 * math.pi, 36, endpoint=False)
+    zs = np.linspace(0.765, 0.865, 16)
+    T, Z = np.meshgrid(thetas, zs)
+    # Radius tapers from 0.033m at base to 0.020m at top
+    frac = (Z - 0.765) / 0.100
+    R = 0.033 * (1.0 - frac) + 0.020 * frac
+    xs = -0.18 + R * np.cos(T)
+    ys = -0.22 + R * np.sin(T)
+    pts = np.stack([xs.ravel(), ys.ravel(), Z.ravel()], axis=1)
+    # Top disk with upward normals (0, 0, 1)
+    r_top = np.linspace(0.002, 0.020, 6)
+    T2, R2 = np.meshgrid(thetas, r_top)
+    top_pts = np.stack([-0.18 + (R2 * np.cos(T2)).ravel(), -0.22 + (R2 * np.sin(T2)).ravel(), np.full(T2.size, 0.865)], axis=1)
+    all_pts = np.vstack([pts, top_pts])
+
+    cand = synthesize_topdown_grasp(all_pts, geom=GripperGeometry(table_z_w=0.765))
+    assert cand is not None
+    # Must grasp mid-body (z <= 0.830), NOT narrow top rim (~0.855-0.865)
+    assert cand.xyz_world[2] <= 0.830, cand
+
+
 if __name__ == "__main__":
     test_elongated_bar_pinches_narrow_axis()
     test_cylinder_grasps_mid_body_and_avoids_flanking_obstacles()
-    print("[PASS] test_grasp_synthesizer: all 2 test groups passed!")
+    test_tapered_frustum_rejects_narrow_top_rim_via_3d_normals()
+    print("[PASS] test_grasp_synthesizer: all 3 test groups passed!")

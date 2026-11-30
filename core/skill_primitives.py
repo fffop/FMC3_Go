@@ -262,7 +262,7 @@ class ManipulationSkills:
             left={"x": dx, "y": dy, "z": z_safe, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": use_yaw} if arm == "left" else None,
             right={"x": dx, "y": dy, "z": z_safe, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": use_yaw} if arm == "right" else None,
             mode="joint",  # Executor automatically uses orientation-preserving cartesian while holding!
-            speed="normal",
+            speed="slow",
         )
         rep_t, cur_obs = self._run_kps([kp_raise, kp_transit], cur_obs, step_fn, is_done_fn)
         total_steps += rep_t.total_env_steps

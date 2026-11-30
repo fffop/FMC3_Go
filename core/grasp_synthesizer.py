@@ -205,10 +205,14 @@ def synthesize_topdown_grasp(
         z_err_norm = (z_s - z_ideal) / max(0.025, 0.45 * height)
         stability = float(math.exp(-0.5 * z_err_norm * z_err_norm))
 
+        # Evaluate all yaw bins within this horizontal slice first so width_score compares
+        # minor vs major axis WITHIN the same slice (never biasing toward narrow top rims).
+        slice_entries: list[dict[str, Any]] = []
         for raw_yaw in yaw_grid:
             yaw_deg = _wrap_yaw_90(raw_yaw)
             yaw_rad = math.radians(yaw_deg)
             u_jaw = np.array([-math.cos(yaw_rad), -math.sin(yaw_rad)], dtype=np.float64)
+            u_jaw_3d = np.array([u_jaw[0], u_jaw[1], 0.0], dtype=np.float64)
             u_perp = np.array([math.sin(yaw_rad), -math.cos(yaw_rad)], dtype=np.float64)
 
             s_jaw = rel_xy @ u_jaw
@@ -219,7 +223,7 @@ def synthesize_topdown_grasp(
                 corridor = np.ones(len(pts_s), dtype=bool)
 
             sj = s_jaw[corridor]
-            nj = nrm_s[corridor, :2]
+            nj_3d = nrm_s[corridor]  # Full 3D unit outward normals (preserves n_z!)
 
             s_min = float(np.percentile(sj, 5))
             s_max = float(np.percentile(sj, 95))
@@ -240,16 +244,18 @@ def synthesize_topdown_grasp(
             if n_l_cnt == 0 or n_r_cnt == 0:
                 continue
 
-            nl_mean = np.mean(nj[left_m], axis=0)
-            nr_mean = np.mean(nj[right_m], axis=0)
+            nl_mean = np.mean(nj_3d[left_m], axis=0)
+            nr_mean = np.mean(nj_3d[right_m], axis=0)
             nl_norm = float(np.linalg.norm(nl_mean))
             nr_norm = float(np.linalg.norm(nr_mean))
-            nl_unit = nl_mean / nl_norm if nl_norm > 1e-6 else -u_jaw
-            nr_unit = nr_mean / nr_norm if nr_norm > 1e-6 else u_jaw
+            nl_unit = nl_mean / nl_norm if nl_norm > 1e-6 else -u_jaw_3d
+            nr_unit = nr_mean / nr_norm if nr_norm > 1e-6 else u_jaw_3d
 
-            # Antipodal force-closure: left outward normal opposes +u_jaw, right aligns with +u_jaw
+            # Full 3D Coulomb friction-cone antipodal force-closure:
+            # vertical side walls (n_z ~ 0) score ~1.0; upward-tilted top rims (large n_z)
+            # naturally score low because pinching them generates vertical ejection force.
             antipodal = 0.5 * (
-                max(0.0, float(np.dot(-nl_unit, u_jaw))) + max(0.0, float(np.dot(nr_unit, u_jaw)))
+                max(0.0, float(np.dot(-nl_unit, u_jaw_3d))) + max(0.0, float(np.dot(nr_unit, u_jaw_3d)))
             )
             balance = float(min(n_l_cnt, n_r_cnt)) / float(max(n_l_cnt, n_r_cnt))
 
@@ -273,35 +279,51 @@ def synthesize_topdown_grasp(
                     collision_free = False
                     collision_penalty = min(1.0, float(n_col) / 12.0)
 
-            # Narrower cross-section leaves more finger clearance margin & prefers true minor axis
-            width_score = max(0.0, 1.0 - 0.85 * (jaw_width / geom.max_jaw_width_m))
-
-            # Gentle bilateral-visibility tie-breaker for rotationally symmetric objects
             vis_score = 0.5
             if view_xy is not None:
                 vis_score = float(1.0 - abs(float(np.dot(u_jaw, view_xy))))
 
-            total = (
-                0.40 * antipodal
-                + 0.27 * width_score
-                + 0.18 * stability
-                + 0.12 * balance
-                + 0.03 * vis_score
-                - 0.60 * collision_penalty
-            )
+            slice_entries.append({
+                "yaw_deg": yaw_deg,
+                "u_jaw": u_jaw,
+                "xy_c": xy_c,
+                "jaw_width": jaw_width,
+                "antipodal": antipodal,
+                "balance": balance,
+                "collision_free": collision_free,
+                "collision_penalty": collision_penalty,
+                "vis_score": vis_score,
+            })
 
+        if not slice_entries:
+            continue
+        slice_max_w = max(e["jaw_width"] for e in slice_entries)
+        for e in slice_entries:
+            # Within-slice relative narrowness: prefers minor axis at this z without preferring narrow tips
+            width_score = max(0.0, 1.0 - 0.85 * (e["jaw_width"] / max(slice_max_w, 1e-4)))
+            total = (
+                0.42 * e["antipodal"]
+                + 0.24 * stability
+                + 0.19 * width_score
+                + 0.12 * e["balance"]
+                + 0.03 * e["vis_score"]
+                - 0.60 * e["collision_penalty"]
+            )
+            xy_c = e["xy_c"]
+            u_jaw = e["u_jaw"]
+            jaw_width = e["jaw_width"]
             xyz_w = np.array([xy_c[0], xy_c[1], z_s], dtype=np.float64)
             contact_l = np.array([xy_c[0] - 0.5 * jaw_width * u_jaw[0], xy_c[1] - 0.5 * jaw_width * u_jaw[1], z_s], dtype=np.float64)
             contact_r = np.array([xy_c[0] + 0.5 * jaw_width * u_jaw[0], xy_c[1] + 0.5 * jaw_width * u_jaw[1], z_s], dtype=np.float64)
 
             cand = GraspCandidate(
                 xyz_world=xyz_w,
-                yaw_deg=yaw_deg,
+                yaw_deg=e["yaw_deg"],
                 jaw_width_m=jaw_width,
                 z_top_w=z_top,
                 z_bottom_w=z_bottom,
-                antipodal_score=antipodal,
-                collision_free=collision_free,
+                antipodal_score=e["antipodal"],
+                collision_free=e["collision_free"],
                 stability_score=stability,
                 total_score=total,
                 contact_left_w=contact_l,
