@@ -360,6 +360,7 @@ class RobotCellProxy:
         source_query: str,
         target_query: str,
         plane_z_w: float | None = None,
+        refresh_target: bool = False,
     ) -> dict[str, Any]:
         pz = self._geom.table_z_w if plane_z_w is None else float(plane_z_w)
         calibs = self._calibs_fn(self._obs)
@@ -367,7 +368,9 @@ class RobotCellProxy:
         head_calib = calibs.get("cam_head")
         if head_img is None or head_calib is None:
             return {"ok": False, "note": "cam_head unavailable"}
-        return self._vision.align_2d(head_img, head_calib, source_query, target_query, plane_z_w=pz)
+        return self._vision.align_2d(
+            head_img, head_calib, source_query, target_query, plane_z_w=pz, reuse_cached_target=not refresh_target
+        )
 
     def snapshot(self, view: str = "cam_head", label: str = "") -> dict[str, Any]:
         vision = self._obs.get("vision", {})

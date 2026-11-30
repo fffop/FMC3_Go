@@ -648,6 +648,12 @@ class VisionToolkit:
         self.segment_fn = segment_fn
         self.mono_depth_fn = mono_depth_fn
         self.multiview_fn = multiview_fn
+        # Ephemeral per-episode cache of unobstructed static target 2D footprints (cleared on reset())
+        self._target_footprint_cache: dict[str, np.ndarray] = {}
+
+    def reset(self) -> None:
+        """Clears ephemeral per-episode target footprint cache."""
+        self._target_footprint_cache.clear()
 
     def locate_3d_multiview(
         self,
@@ -925,8 +931,13 @@ class VisionToolkit:
         target_query: str,
         plane_z_w: float = ARX_X5_TABLE_Z_W,
         max_samples: int = 500,
+        reuse_cached_target: bool = True,
     ) -> dict[str, Any]:
-        """Registers two segmented 2D footprints on `plane_z_w` to compute (dx, dy, dtheta_deg, iou)."""
+        """Registers two segmented 2D footprints on `plane_z_w` to compute (dx, dy, dtheta_deg, iou).
+
+        Caches unobstructed static target footprints within the current episode (`reset()` clears)
+        so alignment stays accurate even when the moving object covers the target.
+        """
         from core.shape_align import align_2d_point_sets
 
         if self.vlm_point_fn is None or self.segment_fn is None:
@@ -964,7 +975,21 @@ class VisionToolkit:
         src_xy = _extract_xy(source_query)
         if src_xy is None:
             return {"ok": False, "note": f"Failed to segment source '{source_query}'"}
-        dst_xy = _extract_xy(target_query)
+
+        norm_key = " ".join(target_query.lower().strip().split())
+        if norm_key.startswith("the "):
+            norm_key = norm_key[4:].strip()
+
+        used_cache = False
+        dst_xy: np.ndarray | None = None
+        if reuse_cached_target and norm_key in self._target_footprint_cache:
+            dst_xy = self._target_footprint_cache[norm_key]
+            used_cache = True
+        else:
+            dst_xy = _extract_xy(target_query)
+            if dst_xy is not None:
+                self._target_footprint_cache[norm_key] = dst_xy
+
         if dst_xy is None:
             return {"ok": False, "note": f"Failed to segment target '{target_query}'"}
 
@@ -972,4 +997,5 @@ class VisionToolkit:
         out = res.as_dict()
         out["source_query"] = source_query
         out["target_query"] = target_query
+        out["target_from_cache"] = used_cache
         return out

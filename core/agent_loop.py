@@ -63,7 +63,7 @@ FROZEN_SYSTEM_PROMPT = """You are a general-purpose bimanual robot manipulation 
 
 ## General Manipulation Principles
 1. Inspect the cameras first; if an official demonstration video is available for the current episode, you may call `inspect_demo_test_time` once to understand the visual stages.
-2. **Pre-localize static destinations before occluding the head camera**: On Turn 1 (when both arms are parked clear of the workspace), locate static destinations so you can pass `target_xyz` directly to `place_object` even if an arm later blocks `cam_head`.
+2. **Static-vs-Dynamic Memory Principle**: On Turn 1 (when both arms are parked clear of `cam_head`), measure all static destinations/landmarks ONCE and save them into `memory` (or call `robot.align_2d` once so the clean static target footprint is cached for the episode). Later, only re-localize dynamic objects that have moved — never re-measure occluded static targets.
 3. **Prefer `run_python` (Python Cell) for multi-step closed-loop routines and geometric math**:
    - Inside `run_python(code)`, you have a persistent per-episode Python environment with `np`, `math`, `memory` (dict), and `robot`:
      - **State**: `robot.state()`, `robot.tcp_pose(arm)`, `robot.gripper_width(arm)`, `robot.is_holding(arm)`, `robot.workspace_bounds()`, `robot.is_done()`, `robot.finish(summary="")`
@@ -496,6 +496,7 @@ class KeyposeAgentLoop:
         """Mandatory per-episode reset: wipes all ephemeral state, memory, and demo buffers."""
         self.executor.reset()
         self.skills.reset()
+        self.vision.reset()
         self.sandbox.reset()
         self.demo_reader.reset()
         self.memory.reset()
