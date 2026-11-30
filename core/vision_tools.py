@@ -139,6 +139,8 @@ class VisionLocationResult:
     collision_free: bool | None = None
     contact_left_w: tuple[float, float, float] | None = None
     contact_right_w: tuple[float, float, float] | None = None
+    bbox_xy_w: tuple[float, float, float, float] | None = None
+    extremes_xy_w: dict[str, list[float]] | None = None
     method: str = "none"
     note: str = ""
 
@@ -164,7 +166,41 @@ class VisionLocationResult:
         if self.contact_left_w is not None and self.contact_right_w is not None:
             d["contact_left_w"] = [round(v, 4) for v in self.contact_left_w]
             d["contact_right_w"] = [round(v, 4) for v in self.contact_right_w]
+        if self.bbox_xy_w is not None:
+            d["bbox_xy_w"] = [round(v, 4) for v in self.bbox_xy_w]
+        if self.extremes_xy_w is not None:
+            d["extremes_xy_w"] = self.extremes_xy_w
         return d
+
+
+def _compute_xy_footprint(
+    pts_w: np.ndarray,
+) -> tuple[tuple[float, float, float, float], dict[str, list[float]]] | tuple[None, None]:
+    """Computes robust world-frame 2D XY bounding box and 4 extreme boundary points."""
+    P = np.asarray(pts_w, dtype=np.float64)
+    if P.ndim != 2 or P.shape[0] < 4 or P.shape[1] < 2:
+        return None, None
+    xy = P[:, :2]
+    finite = np.all(np.isfinite(xy), axis=1)
+    xy = xy[finite]
+    if xy.shape[0] < 4:
+        return None, None
+    x_lo, x_hi = float(np.percentile(xy[:, 0], 2)), float(np.percentile(xy[:, 0], 98))
+    y_lo, y_hi = float(np.percentile(xy[:, 1], 2)), float(np.percentile(xy[:, 1], 98))
+    inlier = (xy[:, 0] >= x_lo) & (xy[:, 0] <= x_hi) & (xy[:, 1] >= y_lo) & (xy[:, 1] <= y_hi)
+    sub = xy[inlier] if int(inlier.sum()) >= 4 else xy
+    i_min_x = int(np.argmin(sub[:, 0]))
+    i_max_x = int(np.argmax(sub[:, 0]))
+    i_min_y = int(np.argmin(sub[:, 1]))
+    i_max_y = int(np.argmax(sub[:, 1]))
+    bbox = (float(sub[i_min_x, 0]), float(sub[i_min_y, 1]), float(sub[i_max_x, 0]), float(sub[i_max_y, 1]))
+    extremes = {
+        "min_x": [round(float(sub[i_min_x, 0]), 4), round(float(sub[i_min_x, 1]), 4)],
+        "max_x": [round(float(sub[i_max_x, 0]), 4), round(float(sub[i_max_x, 1]), 4)],
+        "min_y": [round(float(sub[i_min_y, 0]), 4), round(float(sub[i_min_y, 1]), 4)],
+        "max_y": [round(float(sub[i_max_y, 0]), 4), round(float(sub[i_max_y, 1]), 4)],
+    }
+    return bbox, extremes
 
 
 def encode_rgb_jpeg_data_url(img_rgb: np.ndarray | Image.Image, quality: int = 85) -> str:
@@ -577,6 +613,7 @@ def extract_mask_grasp_geometry(
         grasp_yaw += 180.0
 
     z_top_w = float(np.percentile(P[:, 2], 95)) if used_depth else float(centroid[2])
+    bbox_xy, extremes_xy = _compute_xy_footprint(P)
     return {
         "centroid_xyz_w": (float(centroid[0]), float(centroid[1]), float(centroid[2])),
         "z_top_w": round(z_top_w, 4),
@@ -584,6 +621,8 @@ def extract_mask_grasp_geometry(
         "recommended_grasp_yaw_deg": round(grasp_yaw, 2),
         "major_length_m": round(major_len, 4),
         "minor_width_m": round(minor_wid, 4),
+        "bbox_xy_w": bbox_xy,
+        "extremes_xy_w": extremes_xy,
         "used_depth": used_depth,
     }
 
@@ -698,6 +737,7 @@ class VisionToolkit:
             )
             if cand is not None:
                 is_moge = nm_head is not None
+                bbox_xy, extremes_xy = _compute_xy_footprint(obj_pts)
                 return VisionLocationResult(
                     ok=True,
                     query=query,
@@ -711,6 +751,8 @@ class VisionToolkit:
                     collision_free=bool(cand.collision_free),
                     contact_left_w=(float(cand.contact_left_w[0]), float(cand.contact_left_w[1]), float(cand.contact_left_w[2])),
                     contact_right_w=(float(cand.contact_right_w[0]), float(cand.contact_right_w[1]), float(cand.contact_right_w[2])),
+                    bbox_xy_w=bbox_xy,
+                    extremes_xy_w=extremes_xy,
                     method="moge2_antipodal" if is_moge else "vggt_multiview_antipodal",
                     note=f"scale={getattr(rec, 'metric_scale', 1.0):.3f}" if is_moge else f"cam_align_err={rec.cam_align_err_m*1000:.1f}mm",
                 )
@@ -785,6 +827,8 @@ class VisionToolkit:
         rec_yaw: float | None = None
         minor_w: float | None = None
         major_l: float | None = None
+        bbox_xy: tuple[float, float, float, float] | None = None
+        extremes_xy: dict[str, list[float]] | None = None
         z_top: float | None = float(xyz[2])
         if self.segment_fn is not None:
             mask = self.segment_fn(img_rgb, u, v)
@@ -796,6 +840,8 @@ class VisionToolkit:
                     rec_yaw = float(geom["recommended_grasp_yaw_deg"])
                     minor_w = float(geom["minor_width_m"])
                     major_l = float(geom["major_length_m"])
+                    bbox_xy = geom.get("bbox_xy_w")
+                    extremes_xy = geom.get("extremes_xy_w")
                     method = "mono_depth_sam_pca" if geom.get("used_depth") else "ray_plane_sam_pca"
 
         return VisionLocationResult(
@@ -808,6 +854,8 @@ class VisionToolkit:
             recommended_grasp_yaw_deg=rec_yaw,
             minor_width_m=minor_w,
             major_length_m=major_l,
+            bbox_xy_w=bbox_xy,
+            extremes_xy_w=extremes_xy,
             method=method,
         )
 

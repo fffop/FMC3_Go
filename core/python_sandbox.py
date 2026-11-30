@@ -546,7 +546,7 @@ class PythonCellSandbox:
             try:
                 if isinstance(v, dict) and "xyz_world" in v:
                     s = json.dumps(
-                        {fk: v[fk] for fk in ("ok", "xyz_world", "z_top_w", "recommended_grasp_yaw_deg") if fk in v},
+                        {fk: v[fk] for fk in ("ok", "xyz_world", "z_top_w", "bbox_xy_w", "extremes_xy_w", "recommended_grasp_yaw_deg") if fk in v},
                         ensure_ascii=False,
                     )
                 else:
