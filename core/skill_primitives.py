@@ -279,6 +279,7 @@ class ManipulationSkills:
                 "stage": "transit",
                 "arm": arm,
                 "target": target_query,
+                "dest_xyz_world": dest_xyz_list,
                 "total_env_steps": total_steps,
                 "reason": rep_t.reason,
             }, cur_obs

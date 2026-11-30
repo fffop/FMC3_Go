@@ -62,15 +62,16 @@ FROZEN_SYSTEM_PROMPT = """You are a general-purpose bimanual robot manipulation 
 
 ## General Manipulation Principles
 1. Inspect the cameras first; if an official demonstration video is available for the current episode, you may call `inspect_demo_test_time` once to understand the visual stages.
-2. **Prefer the closed-loop physical skills** for standard manipulation:
+2. **Pre-localize static destinations before occluding the head camera**: On Turn 1 (when both arms are parked clear of the workspace), call `locate_3d` in parallel on static placement destinations so you can pass `target_xyz` directly to `place_object` even if an arm later blocks `cam_head`.
+3. **Prefer the closed-loop physical skills** for standard manipulation:
    - `pick_object(arm, target_query)`: automatically performs coarse 3D localization, eye-in-hand wrist-camera visual servoing (< 3mm centering), slow vertical descent, grasp, and lift verification.
-   - `place_object(arm, target_query, target_xyz=None)`: automatically performs orientation-preserving level transit (never tilts or flips held objects), gentle descent, release, and vertical retract. If an arm might occlude the head camera after picking, call `locate_3d` on static destinations first and pass `target_xyz` directly to `place_object`.
+   - `place_object(arm, target_query, target_xyz=None)`: automatically performs orientation-preserving level transit (never tilts or flips held objects), gentle descent, release, and vertical retract. Pass pre-located `target_xyz` whenever available to avoid arm self-occlusion.
    - `push_or_slide(arm, target_query, delta_xyz)`: linear contact pushing, sliding, or pressing.
    - Choose `arm="left"` for objects on the left side (`x <= 0.05`) and `arm="right"` for objects on the right side (`x > 0.05`).
-3. Use `execute_keyposes` as the general low-level 6-DoF tool for non-standard motions (e.g., returning arms to initial pose, pouring, rotating, bimanual handover, or custom offsets).
-4. Use `locate_3d` and `crop_zoom` whenever you need explicit 3D coordinates or close visual inspection.
-5. After each skill or `execute_keyposes` call, inspect `status`, `gripper_contact`, and the updated camera views to verify progress; if a grasp misses or stalls, recover cleanly within this episode.
-6. Use `episode_memory` to track completed stages or observed sequences within the current episode.
+4. Use `execute_keyposes` as the general low-level 6-DoF tool for non-standard motions (e.g., returning arms to initial pose, pouring, rotating, bimanual handover, or custom offsets).
+5. Use `locate_3d` and `crop_zoom` whenever you need explicit 3D coordinates or close visual inspection.
+6. After each skill or `execute_keyposes` call, inspect `status`, `gripper_contact`, and the updated camera views to verify progress; if a grasp misses or stalls, recover cleanly within this episode.
+7. Use `episode_memory` to track completed stages or observed sequences within the current episode.
 """
 
 
