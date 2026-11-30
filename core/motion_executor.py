@@ -368,8 +368,21 @@ class KeyposeMotionExecutor:
             if moving_arms:
                 arm_trajs: dict[str, np.ndarray] = {}
                 for arm in moving_arms:
+                    # Orientation-preserving transit when holding an object: prefer TCP SE(3)
+                    # cartesian straight-line motion so a held cup/bowl is never tilted or flipped
+                    # by unconstrained joint-space wrist arcs; fall back to joint if cartesian IK fails.
+                    seg_mode = kp.mode
+                    if seg_mode == "joint" and self._last_gripper_cmd[arm] <= 0.15 and cur_g[arm] >= 0.03:
+                        cart_traj, cart_f7, _ = self._plan_single_arm_segment(
+                            arm, cur_q[arm], cur_f7[arm], target_f7[arm], "cartesian", kp.speed
+                        )
+                        if cart_traj is not None:
+                            arm_trajs[arm] = cart_traj
+                            target_f7[arm] = cart_f7
+                            continue
+
                     traj, planned_f7, msg = self._plan_single_arm_segment(
-                        arm, cur_q[arm], cur_f7[arm], target_f7[arm], kp.mode, kp.speed
+                        arm, cur_q[arm], cur_f7[arm], target_f7[arm], seg_mode, kp.speed
                     )
                     if traj is None:
                         hint = ""

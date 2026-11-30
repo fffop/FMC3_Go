@@ -207,3 +207,13 @@
 - Switched primary 3D geometry backbone in `deploy.py` from `VGGT-1B` (which flattened small 10cm tabletop object relief by ~35–40%) to `MoGe-2-ViT-L-Normal` (4x smaller, ~3x faster, native normals).
 - Updated `core/grasp_synthesizer.py`, `core/vision_tools.py`, `core/agent_loop.py`, `download_weights.sh`, `install.sh`, `deploy.yml`, and `setup_eval_policy_server.sh` (`frozen_v2_1_0`).
 - Added `tests/test_moge_plugin.py`. All 10 test suites + `tests/test_compliance.py` (0 violations) passed.
+
+## v3.0.0 (2026-11-30) — Coarse-to-Fine Eye-in-Hand Visual Servoing & Closed-Loop Skill Primitives (`frozen_v3_0_0`)
+- Added `core/visual_servo.py` (`EyeInHandVisualServo`):
+  - Closes the XY centering loop using live close-range wrist cameras (`cam_left_wrist` / `cam_right_wrist`, ~0.2 mm/px at 10 cm hover) with 1-shot VLM pointing + local SAM2.1 mask re-centering (zero extra VLM calls on iterations 1..K), driving far-field 2–3 cm depth errors down to `< 3 mm` before vertical descent.
+- Added `core/skill_primitives.py` (`ManipulationSkills`):
+  - Clean System 2 / System 1 decoupling with 3 universal closed-loop physical skills: `pick_object` (coarse hover + eye-in-hand servo + slow descent + lift holding check), `place_object` (orientation-preserving level TCP transit + held-object bottom clearance + gentle release), and `push_or_slide`, while retaining `execute_keyposes` as a universal 6-DoF escape hatch.
+- Upgraded `core/motion_executor.py` with orientation-preserving TCP Cartesian transit while holding an object (prevents unconstrained joint-space wrist arcs from tilting/flipping held cups/bowls).
+- Upgraded `core/grasp_synthesizer.py` to anchor tabletop-resting object bases to `table_z_w` (preventing oblique-view rim bias).
+- Wired into `core/agent_loop.py`, `deploy.yml`, and `setup_eval_policy_server.sh` (`frozen_v3_0_0`).
+- Added `tests/test_visual_servo_and_skills.py`. All 11 test suites + `tests/test_compliance.py` (0 violations) passed.

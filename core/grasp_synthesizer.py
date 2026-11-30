@@ -146,7 +146,10 @@ def synthesize_topdown_grasp(
         normals = np.divide(pre_nrm, np.maximum(norms, 1e-9))
     else:
         normals = estimate_outward_normals(pts, k=14)
-    z_bottom = max(geom.table_z_w, float(np.percentile(pts[:, 2], 5)))
+    # Anchor bottom of tabletop-resting objects to table_z_w (oblique views often occlude
+    # the object base, inflating p5(z) and biasing grasp slices up toward the fragile top rim).
+    z_p5 = float(np.percentile(pts[:, 2], 5))
+    z_bottom = geom.table_z_w if (z_p5 - geom.table_z_w) < 0.065 else z_p5
     z_top = float(np.percentile(pts[:, 2], 95))
     height = max(0.010, z_top - z_bottom)
     z_min_safe = geom.table_z_w + geom.table_clearance_m

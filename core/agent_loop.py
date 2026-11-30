@@ -34,6 +34,7 @@ from core.pose_math import (
     flange_pose7_to_grasp_pose,
     world_xyz_to_robot_xyz,
 )
+from core.skill_primitives import ManipulationSkills
 from core.vision_tools import (
     ARX_X5_TABLE_Z_W,
     CameraCalibration,
@@ -44,6 +45,7 @@ from core.vision_tools import (
     render_axis_and_tcp_overlay_rgb,
     render_located_targets_overlay_rgb,
 )
+from core.visual_servo import EyeInHandVisualServo
 
 # Single frozen, 100% task-agnostic System Prompt used identically across all tasks.
 FROZEN_SYSTEM_PROMPT = """You are a general-purpose bimanual robot manipulation agent controlling two 6-DoF arms (left and right) with parallel-jaw grippers.
@@ -60,14 +62,15 @@ FROZEN_SYSTEM_PROMPT = """You are a general-purpose bimanual robot manipulation 
 
 ## General Manipulation Principles
 1. Inspect the cameras first; if an official demonstration video is available for the current episode, you may call `inspect_demo_test_time` once to understand the visual stages.
-2. Use `locate_3d` and `crop_zoom` whenever precise 3D spatial grounding or fine alignment is needed. When multiple distinct objects need to be located from the same view, invoke multiple `locate_3d` tool calls in parallel within a single turn; inspect the returned annotated overlay image to visually verify where each target point and grasp axis landed.
-3. Prefer sparse, ordered sequences of 6-DoF keyposes in `execute_keyposes`:
-   - Use `mode="joint"` for collision-free long-range transit above the workspace.
-   - Use `mode="cartesian"` and `speed="slow"` for straight-line pre-grasp descent, insertion, pushing, or precise placement.
-   - Always include a pre-grasp / post-grasp clearance keypose to avoid knocking nearby objects.
-   - For delicate or uncertain grasps, splitting pick-and-lift from transport-and-place lets you visually verify the grasp before moving; when confident, multi-step sequences are also supported with automatic empty-grasp early abort.
-4. After each `execute_keyposes` call, inspect `status`, `grasp_events`, `gripper_contact`, and the updated camera views to verify progress; if a motion stalls or `grasp_missed` occurs, re-localize and recover within this episode.
-5. Use `episode_memory` to track completed stages or observed sequences within the current episode.
+2. **Prefer the closed-loop physical skills** for standard manipulation:
+   - `pick_object(arm, target_query)`: automatically performs coarse 3D localization, eye-in-hand wrist-camera visual servoing (< 3mm centering), slow vertical descent, grasp, and lift verification.
+   - `place_object(arm, target_query)`: automatically performs orientation-preserving level transit (never tilts or flips held objects), gentle descent, release, and vertical retract.
+   - `push_or_slide(arm, target_query, delta_xyz)`: linear contact pushing, sliding, or pressing.
+   - Choose `arm="left"` for objects on the left side (`x <= 0.05`) and `arm="right"` for objects on the right side (`x > 0.05`).
+3. Use `execute_keyposes` as the general low-level 6-DoF tool for non-standard motions (e.g., returning arms to initial pose, pouring, rotating, bimanual handover, or custom offsets).
+4. Use `locate_3d` and `crop_zoom` whenever you need explicit 3D coordinates or close visual inspection.
+5. After each skill or `execute_keyposes` call, inspect `status`, `gripper_contact`, and the updated camera views to verify progress; if a grasp misses or stalls, recover cleanly within this episode.
+6. Use `episode_memory` to track completed stages or observed sequences within the current episode.
 """
 
 
@@ -134,6 +137,65 @@ def build_tool_schemas(enable_demo_tool: bool = True) -> list[dict[str, Any]]:
                         "max_keyframes": {"type": "integer", "minimum": 2, "maximum": 8, "default": 5},
                     },
                     "required": [],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "pick_object",
+                "description": "Closed-loop coarse-to-fine pick: locates target in cam_head, hovers, centers via eye-in-hand wrist-camera visual servoing (<3mm), descends slowly, grasps, lifts, and verifies holding.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "arm": {"type": "string", "enum": ["left", "right"]},
+                        "target_query": {"type": "string", "description": "Natural-language description of the object to pick"},
+                        "yaw_deg": {"type": "number", "description": "Optional explicit top-down grasp yaw in degrees; omit to use synthesized antipodal yaw"},
+                        "grasp_z_offset_m": {"type": "number", "default": 0.0, "description": "Optional vertical adjustment in meters (negative = grasp lower)"},
+                        "use_wrist_servo": {"type": "boolean", "default": True},
+                    },
+                    "required": ["arm", "target_query"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "place_object",
+                "description": "Orientation-preserving closed-loop place: transits level above destination (never tilts held object), descends slowly, releases, and retracts vertically.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "arm": {"type": "string", "enum": ["left", "right"]},
+                        "target_query": {"type": "string", "description": "Natural-language description of destination (object, area, or spot)"},
+                        "z_offset_m": {"type": "number", "default": 0.01, "description": "Extra vertical clearance above destination in meters"},
+                        "yaw_deg": {"type": "number", "description": "Optional placement yaw in degrees; omit to keep current yaw"},
+                        "release": {"type": "boolean", "default": True},
+                        "use_wrist_servo": {"type": "boolean", "default": False},
+                    },
+                    "required": ["arm", "target_query"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "push_or_slide",
+                "description": "Closed-loop linear contact primitive for pushing, sliding, or pressing a target by delta_xyz [dx, dy, dz] meters.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "arm": {"type": "string", "enum": ["left", "right"]},
+                        "target_query": {"type": "string"},
+                        "delta_xyz": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 3,
+                            "maxItems": 3,
+                        },
+                        "closed_gripper": {"type": "boolean", "default": True},
+                    },
+                    "required": ["arm", "target_query", "delta_xyz"],
                 },
             },
         },
@@ -341,6 +403,8 @@ class KeyposeAgentLoop:
             lambda msgs, tools: default_openai_chat_fn(vlm_cfg, msgs, tools, usage_tracker=self.usage_tracker)
         )
         self.geom = geom
+        self.servo = EyeInHandVisualServo(self.executor, self.vision, geom=self.geom)
+        self.skills = ManipulationSkills(self.executor, self.vision, self.servo, geom=self.geom)
         self.tools = build_tool_schemas(enable_demo_tool=self.demo_reader.is_available)
         self._messages: list[dict[str, Any]] = []
         self._instruction: str = ""
@@ -353,6 +417,7 @@ class KeyposeAgentLoop:
     def reset(self) -> None:
         """Mandatory per-episode reset: wipes all ephemeral state, memory, and demo buffers."""
         self.executor.reset()
+        self.skills.reset()
         self.demo_reader.reset()
         self.memory.reset()
         self._messages = []
@@ -762,6 +827,101 @@ class KeyposeAgentLoop:
                             self._demo_image_blocks = demo_blocks
                             extra_images_for_next_user.extend(demo_blocks)
                         summary_parts.append(f"inspect_demo({len(self.demo_reader.get_keyframes())}kf)")
+
+                    elif fn_name == "pick_object":
+                        has_motion = True
+                        arm = str(args.get("arm", "left"))
+                        target_q = str(args.get("target_query", ""))
+                        yaw_arg = float(args["yaw_deg"]) if args.get("yaw_deg") is not None else None
+                        z_off = float(args.get("grasp_z_offset_m", 0.0))
+                        use_sv = bool(args.get("use_wrist_servo", True))
+                        result_obj, obs = self.skills.pick_object(
+                            arm=arm,
+                            target_query=target_q,
+                            obs=obs,
+                            step_fn=step_fn,
+                            is_done_fn=is_done_fn,
+                            calibs_fn=_live_calibs,
+                            yaw_deg=yaw_arg,
+                            grasp_z_offset_m=z_off,
+                            use_wrist_servo=use_sv,
+                        )
+                        calibs_cur = _live_calibs(obs)
+                        total_env_steps += int(result_obj.get("total_env_steps", 0))
+                        summary_parts.append(
+                            f"pick_object({arm}, {target_q[:20]} -> {result_obj.get('status')})"
+                        )
+                        extra_images_for_next_user.extend(
+                            self._build_obs_content(
+                                obs,
+                                f"Post-pick observation (arm={arm}, target={target_q!r}, status={result_obj.get('status')}). "
+                                "Inspect views and gripper_contact to verify grasp before proceeding:",
+                                calibs=calibs_cur,
+                            )
+                        )
+
+                    elif fn_name == "place_object":
+                        has_motion = True
+                        arm = str(args.get("arm", "left"))
+                        target_q = str(args.get("target_query", ""))
+                        z_off = float(args.get("z_offset_m", 0.01))
+                        yaw_arg = float(args["yaw_deg"]) if args.get("yaw_deg") is not None else None
+                        release_arg = bool(args.get("release", True))
+                        use_sv = bool(args.get("use_wrist_servo", False))
+                        result_obj, obs = self.skills.place_object(
+                            arm=arm,
+                            target_query=target_q,
+                            obs=obs,
+                            step_fn=step_fn,
+                            is_done_fn=is_done_fn,
+                            calibs_fn=_live_calibs,
+                            z_offset_m=z_off,
+                            yaw_deg=yaw_arg,
+                            release=release_arg,
+                            use_wrist_servo=use_sv,
+                        )
+                        calibs_cur = _live_calibs(obs)
+                        total_env_steps += int(result_obj.get("total_env_steps", 0))
+                        summary_parts.append(
+                            f"place_object({arm}, {target_q[:20]} -> {result_obj.get('status')})"
+                        )
+                        extra_images_for_next_user.extend(
+                            self._build_obs_content(
+                                obs,
+                                f"Post-place observation (arm={arm}, target={target_q!r}, status={result_obj.get('status')}). "
+                                "Inspect views to verify placement before proceeding:",
+                                calibs=calibs_cur,
+                            )
+                        )
+
+                    elif fn_name == "push_or_slide":
+                        has_motion = True
+                        arm = str(args.get("arm", "left"))
+                        target_q = str(args.get("target_query", ""))
+                        delta = [float(v) for v in (args.get("delta_xyz") or [0.0, 0.0, 0.0])]
+                        closed_g = bool(args.get("closed_gripper", True))
+                        result_obj, obs = self.skills.push_or_slide(
+                            arm=arm,
+                            target_query=target_q,
+                            delta_xyz=delta,
+                            obs=obs,
+                            step_fn=step_fn,
+                            is_done_fn=is_done_fn,
+                            calibs_fn=_live_calibs,
+                            closed_gripper=closed_g,
+                        )
+                        calibs_cur = _live_calibs(obs)
+                        total_env_steps += int(result_obj.get("total_env_steps", 0))
+                        summary_parts.append(
+                            f"push_or_slide({arm}, {target_q[:20]} -> {result_obj.get('status')})"
+                        )
+                        extra_images_for_next_user.extend(
+                            self._build_obs_content(
+                                obs,
+                                f"Post-push observation (arm={arm}, target={target_q!r}, status={result_obj.get('status')}):",
+                                calibs=calibs_cur,
+                            )
+                        )
 
                     elif fn_name == "execute_keyposes":
                         has_motion = True

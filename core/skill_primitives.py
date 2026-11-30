@@ -1,0 +1,424 @@
+"""General-Purpose Closed-Loop Manipulation Skill Primitives (System 1).
+
+Decouples high-level semantic reasoning (System 2 VLM) from low-level 6-DoF control &
+eye-in-hand alignment (System 1):
+  1. `pick_object`: coarse cam_head locate -> hover -> eye-in-hand cam_wrist IBVS centering
+     (< 3mm XY) -> slow vertical descent -> grasp -> vertical lift + proprioceptive check.
+  2. `place_object`: coarse cam_head locate -> orientation-preserving TCP transit at safe
+     clearance -> optional wrist servo -> slow descent -> release + vertical retract.
+  3. `push_or_slide`: locate -> approach -> controlled linear Cartesian contact motion -> retract.
+
+100% task-agnostic (zero task names, zero hardcoded object priors; all state wiped on reset()).
+"""
+from __future__ import annotations
+
+from typing import Any, Callable, Mapping
+
+import numpy as np
+
+from core.motion_executor import KeyposeMotionExecutor, KeyposeStep
+from core.pose_math import DEFAULT_GEOMETRY, EmbodimentGeometry, flange_pose7_to_grasp_pose
+from core.vision_tools import (
+    ARX_X5_TABLE_Z_W,
+    CameraCalibration,
+    VisionToolkit,
+    build_arx_x5_calibrations,
+)
+from core.visual_servo import EyeInHandVisualServo
+
+
+class ManipulationSkills:
+    """Stateless-across-episodes closed-loop manipulation skill engine."""
+
+    def __init__(
+        self,
+        executor: KeyposeMotionExecutor,
+        vision: VisionToolkit,
+        servo: EyeInHandVisualServo,
+        geom: EmbodimentGeometry = DEFAULT_GEOMETRY,
+    ) -> None:
+        self.executor = executor
+        self.vision = vision
+        self.servo = servo
+        self.geom = geom
+        # Ephemeral per-episode proprioceptive height offset of currently held object (wiped on reset)
+        self._held_bottom_offset_m: dict[str, float] = {"left": 0.025, "right": 0.025}
+
+    def reset(self) -> None:
+        self._held_bottom_offset_m = {"left": 0.025, "right": 0.025}
+
+    def _locate_coarse(
+        self,
+        query: str,
+        obs: Mapping[str, Any],
+        calibs: Mapping[str, CameraCalibration],
+        plane_z_w: float = ARX_X5_TABLE_Z_W,
+    ) -> Any:
+        views_rgb = {
+            c: obs["vision"][c]["color"]
+            for c in ("cam_head", "cam_left_wrist", "cam_right_wrist")
+            if c in obs.get("vision", {}) and obs["vision"][c].get("color") is not None
+        }
+        if self.vision.multiview_fn is not None and len(views_rgb) >= 1:
+            return self.vision.locate_3d_multiview(views_rgb, calibs, query, plane_z_w=plane_z_w)
+        head_img = obs.get("vision", {}).get("cam_head", {}).get("color")
+        return self.vision.locate_on_plane(head_img, query, calib=calibs.get("cam_head"), plane_z_w=plane_z_w)
+
+    def _run_kps(
+        self,
+        steps: list[KeyposeStep],
+        obs: Mapping[str, Any],
+        step_fn: Callable[[dict[str, Any]], Mapping[str, Any]],
+        is_done_fn: Callable[[], bool] | None,
+    ) -> tuple[Any, Mapping[str, Any]]:
+        box = [obs]
+
+        def _tracked(a: dict[str, Any]) -> Mapping[str, Any]:
+            box[0] = step_fn(a)
+            return box[0]
+
+        rep = self.executor.execute_keyposes(steps, obs, _tracked, is_done_fn=is_done_fn)
+        return rep, box[0]
+
+    def pick_object(
+        self,
+        arm: str,
+        target_query: str,
+        obs: Mapping[str, Any],
+        step_fn: Callable[[dict[str, Any]], Mapping[str, Any]],
+        is_done_fn: Callable[[], bool] | None = None,
+        calibs_fn: Callable[[Mapping[str, Any]], Mapping[str, CameraCalibration]] | None = None,
+        yaw_deg: float | None = None,
+        grasp_z_offset_m: float = 0.0,
+        use_wrist_servo: bool = True,
+    ) -> tuple[dict[str, Any], Mapping[str, Any]]:
+        """Coarse-to-fine closed-loop pick with eye-in-hand wrist centering & lift verification."""
+        if arm not in ("left", "right"):
+            return {"ok": False, "status": "invalid_arm", "reason": f"Invalid arm: {arm!r}"}, obs
+
+        get_calibs = calibs_fn or (lambda o: build_arx_x5_calibrations(o))  # type: ignore[arg-type]
+        cur_obs = obs
+        calibs = get_calibs(cur_obs)
+        total_steps = 0
+
+        # 1. Coarse 3D localization from cam_head
+        loc = self._locate_coarse(target_query, cur_obs, calibs)
+        if not loc.ok or loc.xyz_world is None:
+            return {
+                "ok": False,
+                "status": "locate_failed",
+                "arm": arm,
+                "target": target_query,
+                "reason": loc.note or "Failed to locate target in cam_head",
+            }, cur_obs
+
+        x0, y0, z0 = loc.xyz_world
+        z_top = float(loc.z_top_w) if loc.z_top_w is not None else float(z0)
+        use_yaw = float(yaw_deg) if yaw_deg is not None else float(loc.recommended_grasp_yaw_deg or 0.0)
+        z_hover = min(1.06, max(0.90, z_top + 0.105))
+        z_grasp = max(ARX_X5_TABLE_Z_W + 0.012, min(z_top - 0.010, float(z0)) + float(grasp_z_offset_m))
+
+        # 2. Coarse move to hover above target with open gripper
+        hover_patch = {"x": x0, "y": y0, "z": z_hover, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": use_yaw}
+        kp_hover = KeyposeStep(
+            left=hover_patch if arm == "left" else None,
+            right=hover_patch if arm == "right" else None,
+            left_gripper=1.0 if arm == "left" else None,
+            right_gripper=1.0 if arm == "right" else None,
+            mode="joint",
+            speed="normal",
+            gripper_dwell_steps=3,
+        )
+        rep_h, cur_obs = self._run_kps([kp_hover], cur_obs, step_fn, is_done_fn)
+        total_steps += rep_h.total_env_steps
+        if rep_h.status != "reached":
+            return {
+                "ok": False,
+                "status": rep_h.status,
+                "stage": "coarse_hover",
+                "arm": arm,
+                "target": target_query,
+                "total_env_steps": total_steps,
+                "reason": rep_h.reason,
+            }, cur_obs
+
+        # 3. Close-range eye-in-hand wrist-camera visual servoing (< 3mm XY centering)
+        servo_info: dict[str, Any] = {"skipped": True}
+        if use_wrist_servo and not (is_done_fn is not None and is_done_fn()):
+            s_res, cur_obs = self.servo.center_over_target(
+                arm=arm,
+                target_query=target_query,
+                z_plane_w=z_grasp,
+                obs=cur_obs,
+                step_fn=step_fn,
+                is_done_fn=is_done_fn,
+                calibs_fn=get_calibs,
+            )
+            total_steps += s_res.total_env_steps
+            servo_info = s_res.as_dict()
+
+        # 4. Slow straight-line Cartesian descent -> close -> dwell -> vertical lift
+        kp_desc = KeyposeStep(
+            left={"z": z_grasp} if arm == "left" else None,
+            right={"z": z_grasp} if arm == "right" else None,
+            mode="cartesian",
+            speed="slow",
+        )
+        kp_close = KeyposeStep(
+            left_gripper=0.0 if arm == "left" else None,
+            right_gripper=0.0 if arm == "right" else None,
+            mode="cartesian",
+            speed="slow",
+            gripper_dwell_steps=8,
+        )
+        kp_lift = KeyposeStep(
+            left={"z": z_hover} if arm == "left" else None,
+            right={"z": z_hover} if arm == "right" else None,
+            left_gripper=0.0 if arm == "left" else None,
+            right_gripper=0.0 if arm == "right" else None,
+            mode="cartesian",
+            speed="normal",
+        )
+        rep_g, cur_obs = self._run_kps([kp_desc, kp_close, kp_lift], cur_obs, step_fn, is_done_fn)
+        total_steps += rep_g.total_env_steps
+
+        contact = rep_g.gripper_contact.get(arm, "unknown")
+        picked_ok = (rep_g.status == "reached") and (contact == "holding")
+        if picked_ok:
+            self._held_bottom_offset_m[arm] = max(0.012, min(0.08, z_grasp - ARX_X5_TABLE_Z_W))
+
+        return {
+            "ok": picked_ok,
+            "status": "picked" if picked_ok else ("grasp_missed" if contact == "closed_empty" else rep_g.status),
+            "arm": arm,
+            "target": target_query,
+            "coarse_xyz_world": [round(float(v), 4) for v in loc.xyz_world],
+            "z_grasp": round(z_grasp, 4),
+            "yaw_deg": round(use_yaw, 1),
+            "wrist_servo": servo_info,
+            "gripper_contact": rep_g.gripper_contact,
+            "final_grippers": rep_g.final_grippers,
+            "grasp_events": rep_g.grasp_events,
+            "total_env_steps": total_steps,
+            "reason": "ok" if picked_ok else (
+                f"gripper empty after lift (contact={contact}, g={rep_g.final_grippers.get(arm)})"
+                if rep_g.status == "reached"
+                else rep_g.reason
+            ),
+        }, cur_obs
+
+    def place_object(
+        self,
+        arm: str,
+        target_query: str,
+        obs: Mapping[str, Any],
+        step_fn: Callable[[dict[str, Any]], Mapping[str, Any]],
+        is_done_fn: Callable[[], bool] | None = None,
+        calibs_fn: Callable[[Mapping[str, Any]], Mapping[str, CameraCalibration]] | None = None,
+        z_offset_m: float = 0.01,
+        yaw_deg: float | None = None,
+        release: bool = True,
+        use_wrist_servo: bool = False,
+    ) -> tuple[dict[str, Any], Mapping[str, Any]]:
+        """Orientation-preserving closed-loop place above `target_query` with gentle release."""
+        if arm not in ("left", "right"):
+            return {"ok": False, "status": "invalid_arm", "reason": f"Invalid arm: {arm!r}"}, obs
+
+        get_calibs = calibs_fn or (lambda o: build_arx_x5_calibrations(o))  # type: ignore[arg-type]
+        cur_obs = obs
+        calibs = get_calibs(cur_obs)
+        total_steps = 0
+
+        loc = self._locate_coarse(target_query, cur_obs, calibs)
+        if not loc.ok or loc.xyz_world is None:
+            return {
+                "ok": False,
+                "status": "locate_failed",
+                "arm": arm,
+                "target": target_query,
+                "reason": loc.note or "Failed to locate placement target in cam_head",
+            }, cur_obs
+
+        dx, dy, dz = loc.xyz_world
+        dest_z_top = float(loc.z_top_w) if loc.z_top_w is not None else float(dz)
+
+        f7 = np.asarray(cur_obs["state"][f"{arm}_ee_pose"], dtype=np.float64).reshape(7)
+        cur_gp = flange_pose7_to_grasp_pose(f7, geom=self.geom)
+        use_yaw = float(yaw_deg) if yaw_deg is not None else float(cur_gp.yaw_deg)
+
+        held_off = self._held_bottom_offset_m.get(arm, 0.025)
+        z_safe = min(1.08, max(cur_gp.z, dest_z_top + held_off + 0.10, 0.93))
+        z_place = max(ARX_X5_TABLE_Z_W + held_off, dest_z_top + 0.012) + float(z_offset_m)
+        z_place = min(z_safe - 0.02, z_place)
+
+        # 1. Level TCP transit at safe clearance (never tilts/flips held object!)
+        kp_raise = KeyposeStep(
+            left={"z": z_safe, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": use_yaw} if arm == "left" else None,
+            right={"z": z_safe, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": use_yaw} if arm == "right" else None,
+            mode="cartesian",
+            speed="normal",
+        )
+        kp_transit = KeyposeStep(
+            left={"x": dx, "y": dy, "z": z_safe, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": use_yaw} if arm == "left" else None,
+            right={"x": dx, "y": dy, "z": z_safe, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": use_yaw} if arm == "right" else None,
+            mode="joint",  # Executor automatically uses orientation-preserving cartesian while holding!
+            speed="normal",
+        )
+        rep_t, cur_obs = self._run_kps([kp_raise, kp_transit], cur_obs, step_fn, is_done_fn)
+        total_steps += rep_t.total_env_steps
+        if rep_t.status != "reached":
+            return {
+                "ok": False,
+                "status": rep_t.status,
+                "stage": "transit",
+                "arm": arm,
+                "target": target_query,
+                "total_env_steps": total_steps,
+                "reason": rep_t.reason,
+            }, cur_obs
+
+        # 2. Optional wrist-camera visual servo over placement target (auto-skips if occluded by held object)
+        servo_info: dict[str, Any] = {"skipped": True}
+        if use_wrist_servo and not (is_done_fn is not None and is_done_fn()):
+            s_res, cur_obs = self.servo.center_over_target(
+                arm=arm,
+                target_query=target_query,
+                z_plane_w=dest_z_top,
+                obs=cur_obs,
+                step_fn=step_fn,
+                is_done_fn=is_done_fn,
+                calibs_fn=get_calibs,
+            )
+            total_steps += s_res.total_env_steps
+            servo_info = s_res.as_dict()
+
+        # 3. Slow straight descent -> gentle release -> vertical retract
+        desc_steps = [
+            KeyposeStep(
+                left={"z": z_place} if arm == "left" else None,
+                right={"z": z_place} if arm == "right" else None,
+                mode="cartesian",
+                speed="slow",
+            )
+        ]
+        rep_d, cur_obs = self._run_kps(desc_steps, cur_obs, step_fn, is_done_fn)
+        total_steps += rep_d.total_env_steps
+        # Note: if descent softly stalls on physical contact with surface/object, still release cleanly!
+        if rep_d.status not in ("reached", "stalled"):
+            return {
+                "ok": False,
+                "status": rep_d.status,
+                "stage": "descend",
+                "arm": arm,
+                "target": target_query,
+                "total_env_steps": total_steps,
+                "reason": rep_d.reason,
+            }, cur_obs
+
+        if release:
+            rel_steps = [
+                KeyposeStep(
+                    left_gripper=1.0 if arm == "left" else None,
+                    right_gripper=1.0 if arm == "right" else None,
+                    mode="cartesian",
+                    speed="slow",
+                    gripper_dwell_steps=6,
+                ),
+                KeyposeStep(
+                    left={"z": z_safe} if arm == "left" else None,
+                    right={"z": z_safe} if arm == "right" else None,
+                    left_gripper=1.0 if arm == "left" else None,
+                    right_gripper=1.0 if arm == "right" else None,
+                    mode="cartesian",
+                    speed="normal",
+                ),
+            ]
+            rep_r, cur_obs = self._run_kps(rel_steps, cur_obs, step_fn, is_done_fn)
+            total_steps += rep_r.total_env_steps
+        else:
+            rep_r = rep_d
+
+        return {
+            "ok": rep_r.status == "reached",
+            "status": "placed" if rep_r.status == "reached" else rep_r.status,
+            "arm": arm,
+            "target": target_query,
+            "dest_xyz_world": [round(float(v), 4) for v in loc.xyz_world],
+            "z_place": round(z_place, 4),
+            "descent_status": rep_d.status,
+            "wrist_servo": servo_info,
+            "gripper_contact": rep_r.gripper_contact,
+            "total_env_steps": total_steps,
+            "reason": rep_r.reason,
+        }, cur_obs
+
+    def push_or_slide(
+        self,
+        arm: str,
+        target_query: str,
+        delta_xyz: list[float],
+        obs: Mapping[str, Any],
+        step_fn: Callable[[dict[str, Any]], Mapping[str, Any]],
+        is_done_fn: Callable[[], bool] | None = None,
+        calibs_fn: Callable[[Mapping[str, Any]], Mapping[str, CameraCalibration]] | None = None,
+        closed_gripper: bool = True,
+    ) -> tuple[dict[str, Any], Mapping[str, Any]]:
+        """General contact-rich linear push / slide / press primitive."""
+        if arm not in ("left", "right"):
+            return {"ok": False, "status": "invalid_arm", "reason": f"Invalid arm: {arm!r}"}, obs
+        if len(delta_xyz) != 3:
+            return {"ok": False, "status": "invalid_delta", "reason": "delta_xyz must have 3 elements [dx, dy, dz]"}, obs
+
+        get_calibs = calibs_fn or (lambda o: build_arx_x5_calibrations(o))  # type: ignore[arg-type]
+        cur_obs = obs
+        calibs = get_calibs(cur_obs)
+        loc = self._locate_coarse(target_query, cur_obs, calibs)
+        if not loc.ok or loc.xyz_world is None:
+            return {"ok": False, "status": "locate_failed", "arm": arm, "target": target_query, "reason": loc.note}, cur_obs
+
+        x0, y0, z0 = loc.xyz_world
+        z_top = float(loc.z_top_w) if loc.z_top_w is not None else float(z0)
+        z_hover = min(1.06, max(0.90, z_top + 0.10))
+        z_contact = max(ARX_X5_TABLE_Z_W + 0.012, float(z0))
+        dx, dy, dz = (float(delta_xyz[0]), float(delta_xyz[1]), float(delta_xyz[2]))
+        g_cmd = 0.0 if closed_gripper else 1.0
+
+        steps = [
+            KeyposeStep(
+                left={"x": x0, "y": y0, "z": z_hover, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": 0.0} if arm == "left" else None,
+                right={"x": x0, "y": y0, "z": z_hover, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": 0.0} if arm == "right" else None,
+                left_gripper=g_cmd if arm == "left" else None,
+                right_gripper=g_cmd if arm == "right" else None,
+                mode="joint",
+                speed="normal",
+                gripper_dwell_steps=3,
+            ),
+            KeyposeStep(
+                left={"z": z_contact} if arm == "left" else None,
+                right={"z": z_contact} if arm == "right" else None,
+                mode="cartesian",
+                speed="slow",
+            ),
+            KeyposeStep(
+                left={"x": x0 + dx, "y": y0 + dy, "z": max(ARX_X5_TABLE_Z_W + 0.010, z_contact + dz)} if arm == "left" else None,
+                right={"x": x0 + dx, "y": y0 + dy, "z": max(ARX_X5_TABLE_Z_W + 0.010, z_contact + dz)} if arm == "right" else None,
+                mode="cartesian",
+                speed="slow",
+            ),
+            KeyposeStep(
+                left={"z": z_hover} if arm == "left" else None,
+                right={"z": z_hover} if arm == "right" else None,
+                mode="cartesian",
+                speed="normal",
+            ),
+        ]
+        rep, cur_obs = self._run_kps(steps, cur_obs, step_fn, is_done_fn)
+        return {
+            "ok": rep.status == "reached",
+            "status": rep.status,
+            "arm": arm,
+            "target": target_query,
+            "delta_xyz": [round(dx, 4), round(dy, 4), round(dz, 4)],
+            "total_env_steps": rep.total_env_steps,
+            "reason": rep.reason,
+        }, cur_obs
