@@ -620,6 +620,163 @@ class ManipulationSkills:
             "reason": rep.reason,
         }, cur_obs
 
+    def rotate_in_plane(
+        self,
+        arm: str,
+        target_query: str,
+        dtheta_deg: float,
+        obs: Mapping[str, Any],
+        step_fn: Callable[[dict[str, Any]], Mapping[str, Any]],
+        is_done_fn: Callable[[], bool] | None = None,
+        calibs_fn: Callable[[Mapping[str, Any]], Mapping[str, CameraCalibration]] | None = None,
+        lift_m: float = 0.0,
+        approx_xyz: list[float] | None = None,
+        use_wrist_servo: bool = True,
+    ) -> tuple[dict[str, Any], Mapping[str, Any]]:
+        """General in-plane rotation primitive: grasps target, rotates by `dtheta_deg` (CCW about +Z)
+        while keeping it on the table (`lift_m=0.0`) or slightly lifted (`lift_m>0`), automatically
+        chunking large rotations (>75 deg) into wrist-safe relay turns."""
+        if arm not in ("left", "right"):
+            return {"ok": False, "status": "invalid_arm", "reason": f"Invalid arm: {arm!r}"}, obs
+
+        # Wrap dtheta_deg to (-180, 180]
+        rem = ((float(dtheta_deg) + 180.0) % 360.0) - 180.0
+        if abs(rem) < 1.0:
+            return {"ok": True, "status": "reached", "arm": arm, "dtheta_deg": 0.0, "total_env_steps": 0, "reason": "ok"}, obs
+
+        get_calibs = calibs_fn or (lambda o: build_arx_x5_calibrations(o))  # type: ignore[arg-type]
+        cur_obs = obs
+        calibs = get_calibs(cur_obs)
+        total_steps = 0
+
+        loc = None
+        if approx_xyz is not None and len(approx_xyz) == 3:
+            x0, y0, z0 = (float(approx_xyz[0]), float(approx_xyz[1]), float(approx_xyz[2]))
+            z_top = z0 + self.cfg.top_rim_inset_m
+            base_yaw = 0.0
+        else:
+            loc = self._locate_coarse(target_query, cur_obs, calibs)
+            if not loc.ok or loc.xyz_world is None:
+                return {"ok": False, "status": "locate_failed", "arm": arm, "target": target_query, "reason": loc.note}, cur_obs
+            x0, y0, z0 = loc.xyz_world
+            z_top = float(loc.z_top_w) if loc.z_top_w is not None else float(z0)
+            base_yaw = float(loc.recommended_grasp_yaw_deg or 0.0)
+
+        z_grasp = max(self.geom.table_z_w + self.cfg.min_table_clearance_m, min(z_top, float(z0)))
+        z_rot = z_grasp + max(0.0, float(lift_m))
+        z_hover, base_yaw = self._find_reachable_clearance_pose(
+            arm, x0, y0, z_top + self.cfg.hover_clearance_m, z_top + self.cfg.min_hover_clearance_m, base_yaw, cur_obs
+        )
+
+        # Split large rotations into <= 75 deg wrist-safe relay chunks
+        max_chunk = 75.0
+        n_chunks = max(1, int(np.ceil(abs(rem) / max_chunk)))
+        chunk_deg = rem / float(n_chunks)
+        rotated_deg = 0.0
+
+        for c_idx in range(n_chunks):
+            if is_done_fn is not None and is_done_fn():
+                break
+            # Choose starting yaw centered so [start_yaw, start_yaw + chunk_deg] stays inside [-90, 90]
+            start_yaw = base_yaw if abs(base_yaw + chunk_deg) <= 88.0 else float(np.clip(-0.5 * chunk_deg, -60.0, 60.0))
+            end_yaw = start_yaw + chunk_deg
+
+            kp_hover = KeyposeStep(
+                left={"x": x0, "y": y0, "z": z_hover, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": start_yaw} if arm == "left" else None,
+                right={"x": x0, "y": y0, "z": z_hover, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": start_yaw} if arm == "right" else None,
+                left_gripper=1.0 if arm == "left" else None,
+                right_gripper=1.0 if arm == "right" else None,
+                mode="joint",
+                speed="normal",
+                gripper_dwell_steps=3,
+            )
+            rep_h, cur_obs = self._run_kps([kp_hover], cur_obs, step_fn, is_done_fn)
+            total_steps += rep_h.total_env_steps
+            if rep_h.status != "reached":
+                return {
+                    "ok": False, "status": rep_h.status, "arm": arm, "target": target_query,
+                    "rotated_deg": round(rotated_deg, 1), "total_env_steps": total_steps, "reason": rep_h.reason,
+                }, cur_obs
+
+            if c_idx == 0 and use_wrist_servo and not (is_done_fn is not None and is_done_fn()):
+                s_res, cur_obs = self.servo.center_over_target(
+                    arm=arm, target_query=target_query, z_plane_w=z_grasp,
+                    obs=cur_obs, step_fn=step_fn, is_done_fn=is_done_fn, calibs_fn=get_calibs,
+                )
+                total_steps += s_res.total_env_steps
+                if s_res.ok:
+                    x0, y0 = s_res.centered_xy_w
+
+            turn_steps: list[KeyposeStep] = [
+                KeyposeStep(
+                    left={"z": z_grasp} if arm == "left" else None,
+                    right={"z": z_grasp} if arm == "right" else None,
+                    mode="cartesian", speed="slow",
+                ),
+                KeyposeStep(
+                    left_gripper=0.0 if arm == "left" else None,
+                    right_gripper=0.0 if arm == "right" else None,
+                    mode="cartesian", speed="slow", gripper_dwell_steps=6,
+                ),
+            ]
+            if lift_m > 0.002:
+                turn_steps.append(KeyposeStep(
+                    left={"z": z_rot} if arm == "left" else None,
+                    right={"z": z_rot} if arm == "right" else None,
+                    left_gripper=0.0 if arm == "left" else None,
+                    right_gripper=0.0 if arm == "right" else None,
+                    mode="cartesian", speed="slow",
+                ))
+            turn_steps.append(KeyposeStep(
+                left={"yaw_deg": end_yaw} if arm == "left" else None,
+                right={"yaw_deg": end_yaw} if arm == "right" else None,
+                left_gripper=0.0 if arm == "left" else None,
+                right_gripper=0.0 if arm == "right" else None,
+                mode="cartesian", speed="slow",
+            ))
+            if lift_m > 0.002:
+                turn_steps.append(KeyposeStep(
+                    left={"z": z_grasp} if arm == "left" else None,
+                    right={"z": z_grasp} if arm == "right" else None,
+                    left_gripper=0.0 if arm == "left" else None,
+                    right_gripper=0.0 if arm == "right" else None,
+                    mode="cartesian", speed="slow",
+                ))
+            turn_steps.extend([
+                KeyposeStep(
+                    left_gripper=1.0 if arm == "left" else None,
+                    right_gripper=1.0 if arm == "right" else None,
+                    mode="cartesian", speed="slow", gripper_dwell_steps=5,
+                ),
+                KeyposeStep(
+                    left={"z": z_hover} if arm == "left" else None,
+                    right={"z": z_hover} if arm == "right" else None,
+                    left_gripper=1.0 if arm == "left" else None,
+                    right_gripper=1.0 if arm == "right" else None,
+                    mode="cartesian", speed="normal",
+                ),
+            ])
+            rep_t, cur_obs = self._run_kps(turn_steps, cur_obs, step_fn, is_done_fn)
+            total_steps += rep_t.total_env_steps
+            if rep_t.status != "reached":
+                return {
+                    "ok": False, "status": rep_t.status, "arm": arm, "target": target_query,
+                    "rotated_deg": round(rotated_deg, 1), "total_env_steps": total_steps, "reason": rep_t.reason,
+                }, cur_obs
+            rotated_deg += chunk_deg
+
+        return {
+            "ok": True,
+            "status": "rotated",
+            "arm": arm,
+            "target": target_query,
+            "dtheta_deg": round(rem, 1),
+            "rotated_deg": round(rotated_deg, 1),
+            "chunks": n_chunks,
+            "total_env_steps": total_steps,
+            "reason": "ok",
+        }, cur_obs
+
     def active_measure(
         self,
         arm: str,

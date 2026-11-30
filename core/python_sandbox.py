@@ -533,6 +533,32 @@ class RobotCellProxy:
         self._total_env_steps += int(res.get("total_env_steps", 0))
         return res
 
+    def rotate_in_plane(
+        self,
+        arm: str,
+        target_query: str,
+        dtheta_deg: float,
+        lift_m: float = 0.0,
+        approx_xyz: list[float] | None = None,
+        use_wrist_servo: bool = True,
+    ) -> dict[str, Any]:
+        self._guard_motion_budget()
+        self._had_motion = True
+        res, self._obs = self._skills.rotate_in_plane(
+            arm=arm,
+            target_query=target_query,
+            dtheta_deg=float(dtheta_deg),
+            obs=self._obs,
+            step_fn=self._tracked_step,
+            is_done_fn=self._is_done_fn,
+            calibs_fn=self._calibs_fn,
+            lift_m=float(lift_m),
+            approx_xyz=approx_xyz,
+            use_wrist_servo=bool(use_wrist_servo),
+        )
+        self._total_env_steps += int(res.get("total_env_steps", 0))
+        return res
+
 
 class PythonCellSandbox:
     """Persistent per-episode Python Cell interpreter (completely wiped on `reset()`)."""
