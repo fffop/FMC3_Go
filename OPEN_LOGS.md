@@ -1,4 +1,4 @@
-# Keypose Agent — Development & Evaluation Open Logs
+# FMC3-Go — Development & Evaluation Open Logs
 
 > Maintained from Day 1 in strict compliance with RoboDojo Agent Track Rules (Rule 5: Open Logs & Anti-Cheating Protocol).
 > No simulator ground-truth, no hidden checker details, and no RoboDojo rollout-feedback tuning are ever logged or fed back into the agent.
