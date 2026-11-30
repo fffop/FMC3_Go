@@ -7,6 +7,8 @@ import traceback
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 POLICY_ROOT = Path(__file__).resolve().parent
 if str(POLICY_ROOT) not in sys.path:
     sys.path.insert(0, str(POLICY_ROOT))
@@ -130,6 +132,27 @@ def eval_one_episode(TASK_ENV: Any, model_client: Any) -> None:
             flush=True,
         )
     finally:
+        # Honest official-eval settlement: if the agent exited before TASK_ENV.is_episode_end()
+        # (e.g., called finish_episode early, hit max_turns, or aborted), hold the current joint
+        # pose with zero VLM calls until the environment reaches is_episode_end() so eval_env's
+        # default `success=[True]` never produces a false positive.
+        try:
+            while not TASK_ENV.is_episode_end():
+                cur = TASK_ENV.get_obs()
+                st = cur.get("state") or {}
+                if "left_arm_joint_state" not in st or "right_arm_joint_state" not in st:
+                    break
+                lg = float(np.asarray(st.get("left_ee_joint_state", [1.0])).reshape(-1)[0])
+                rg = float(np.asarray(st.get("right_ee_joint_state", [1.0])).reshape(-1)[0])
+                hold_act = {
+                    "left_arm_joint_state": np.asarray(st["left_arm_joint_state"], dtype=np.float32).tolist(),
+                    "right_arm_joint_state": np.asarray(st["right_arm_joint_state"], dtype=np.float32).tolist(),
+                    "left_ee_joint_state": [float(np.clip(lg, 0.0, 1.0))],
+                    "right_ee_joint_state": [float(np.clip(rg, 0.0, 1.0))],
+                }
+                TASK_ENV.take_action(hold_act)
+        except Exception:
+            pass
         agent.reset()
 
 
