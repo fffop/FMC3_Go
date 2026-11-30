@@ -17,7 +17,14 @@ from typing import Any, Callable, Mapping
 import numpy as np
 
 from core.motion_executor import KeyposeMotionExecutor, KeyposeStep
-from core.pose_math import DEFAULT_GEOMETRY, EmbodimentGeometry, flange_pose7_to_grasp_pose
+from core.pose_math import (
+    DEFAULT_GEOMETRY,
+    EmbodimentGeometry,
+    GraspPose,
+    flange_pose7_to_grasp_pose,
+    grasp_pose_to_flange_pose7,
+    validate_grasp_pose,
+)
 from core.vision_tools import (
     ARX_X5_TABLE_Z_W,
     CameraCalibration,
@@ -63,6 +70,35 @@ class ManipulationSkills:
             return self.vision.locate_3d_multiview(views_rgb, calibs, query, plane_z_w=plane_z_w)
         head_img = obs.get("vision", {}).get("cam_head", {}).get("color")
         return self.vision.locate_on_plane(head_img, query, calib=calibs.get("cam_head"), plane_z_w=plane_z_w)
+
+    def _find_reachable_clearance_pose(
+        self,
+        arm: str,
+        x: float,
+        y: float,
+        z_preferred: float,
+        z_min: float,
+        preferred_yaw: float,
+        obs: Mapping[str, Any],
+    ) -> tuple[float, float]:
+        """Searches via planner.solve_ik (1ms pure kinematics) for the highest IK-reachable
+        clearance height in [z_min, z_preferred] without hardcoding an upper z cap."""
+        cur_q = np.asarray(obs["state"][f"{arm}_arm_joint_state"], dtype=np.float64).reshape(-1)
+        z_hi = max(z_preferred, z_min)
+        n_steps = max(1, int(round((z_hi - z_min) / 0.025)))
+        z_cands = [z_hi - i * ((z_hi - z_min) / n_steps) for i in range(n_steps + 1)]
+        yaw_cands = [preferred_yaw] if abs(preferred_yaw) < 5.0 else [preferred_yaw, 0.0]
+
+        for yaw_c in yaw_cands:
+            for z_c in z_cands:
+                gp = GraspPose(x=x, y=y, z=z_c, pitch_deg=0.0, roll_deg=0.0, yaw_deg=yaw_c)
+                ok, _ = validate_grasp_pose(arm, gp, geom=self.geom)
+                if not ok:
+                    continue
+                f7 = grasp_pose_to_flange_pose7(gp, geom=self.geom)
+                if self.executor.planner.solve_ik(arm, cur_q, f7) is not None:
+                    return float(z_c), float(yaw_c)
+        return float(z_preferred), float(preferred_yaw)
 
     def _run_kps(
         self,
@@ -115,8 +151,12 @@ class ManipulationSkills:
         x0, y0, z0 = loc.xyz_world
         z_top = float(loc.z_top_w) if loc.z_top_w is not None else float(z0)
         use_yaw = float(yaw_deg) if yaw_deg is not None else float(loc.recommended_grasp_yaw_deg or 0.0)
-        z_hover = min(1.06, max(0.90, z_top + 0.105))
         z_grasp = max(ARX_X5_TABLE_Z_W + 0.012, min(z_top - 0.010, float(z0)) + float(grasp_z_offset_m))
+        z_hover_pref = max(0.90, z_top + 0.105)
+        z_hover_min = max(z_top + 0.045, z_grasp + 0.06)
+        z_hover, use_yaw = self._find_reachable_clearance_pose(
+            arm, x0, y0, z_hover_pref, z_hover_min, use_yaw, cur_obs
+        )
 
         # 2. Coarse move to hover above target with open gripper
         hover_patch = {"x": x0, "y": y0, "z": z_hover, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": use_yaw}
@@ -253,41 +293,29 @@ class ManipulationSkills:
         use_yaw = float(yaw_deg) if yaw_deg is not None else float(cur_gp.yaw_deg)
 
         held_off = self._held_bottom_offset_m.get(arm, 0.025)
-        # Keep transit height inside ARX X5's optimal 6-DoF horizontal reach envelope (~0.89-0.94m)
-        z_safe = min(0.94, max(dest_z_top + held_off + 0.075, 0.89))
         z_place = max(ARX_X5_TABLE_Z_W + held_off, dest_z_top + 0.012) + float(z_offset_m)
+        z_pref = max(cur_gp.z, dest_z_top + held_off + 0.075, z_place + 0.07)
+        z_min_transit = max(dest_z_top + held_off + 0.03, z_place + 0.03)
+        z_safe, use_yaw = self._find_reachable_clearance_pose(
+            arm, dx, dy, z_pref, z_min_transit, use_yaw, cur_obs
+        )
         z_place = min(z_safe - 0.02, z_place)
 
-        # 1. Level TCP transit at safe clearance (never tilts/flips held object!)
-        # If high transit is outside 6-DoF IK envelope at extended reach, retry with slightly
-        # lower clearance (still above held_off + dest_z_top) or neutral yaw=0.
-        transit_candidates = [
-            (z_safe, use_yaw),
-            (max(z_place + 0.03, z_safe - 0.035), use_yaw),
-            (max(z_place + 0.03, z_safe - 0.035), 0.0),
-        ]
-        rep_t = None
-        for cand_z, cand_yaw in transit_candidates:
-            kp_raise = KeyposeStep(
-                left={"z": cand_z, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": cand_yaw} if arm == "left" else None,
-                right={"z": cand_z, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": cand_yaw} if arm == "right" else None,
-                mode="cartesian",
-                speed="normal",
-            )
-            kp_transit = KeyposeStep(
-                left={"x": dx, "y": dy, "z": cand_z, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": cand_yaw} if arm == "left" else None,
-                right={"x": dx, "y": dy, "z": cand_z, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": cand_yaw} if arm == "right" else None,
-                mode="joint",  # Executor automatically uses orientation-preserving cartesian while holding!
-                speed="slow",
-            )
-            rep_t, cur_obs = self._run_kps([kp_raise, kp_transit], cur_obs, step_fn, is_done_fn)
-            total_steps += rep_t.total_env_steps
-            if rep_t.status == "reached":
-                z_safe = cand_z
-                break
-            if rep_t.status != "ik_failed":
-                break
-        assert rep_t is not None
+        # 1. Level TCP transit at IK-verified clearance height (never tilts/flips held object!)
+        kp_raise = KeyposeStep(
+            left={"z": z_safe, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": use_yaw} if arm == "left" else None,
+            right={"z": z_safe, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": use_yaw} if arm == "right" else None,
+            mode="cartesian",
+            speed="normal",
+        )
+        kp_transit = KeyposeStep(
+            left={"x": dx, "y": dy, "z": z_safe, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": use_yaw} if arm == "left" else None,
+            right={"x": dx, "y": dy, "z": z_safe, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": use_yaw} if arm == "right" else None,
+            mode="joint",  # Executor automatically uses orientation-preserving cartesian while holding!
+            speed="slow",
+        )
+        rep_t, cur_obs = self._run_kps([kp_raise, kp_transit], cur_obs, step_fn, is_done_fn)
+        total_steps += rep_t.total_env_steps
         if rep_t.status != "reached":
             return {
                 "ok": False,
