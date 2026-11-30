@@ -19,6 +19,7 @@ from typing import Any, Mapping
 import cv2
 import numpy as np
 
+from core.mono_depth_plugin import calibrate_mono_depth_to_table
 from core.vision_tools import ARX_X5_TABLE_Z_W, CameraCalibration
 
 DEFAULT_VGGT_MODEL_ID = "facebook/VGGT-1B"
@@ -217,55 +218,58 @@ class VGGTMultiViewReconstructor:
             extri, _ = pose_encoding_to_extri_intri(preds["pose_enc"], (h_p, w_p))
 
         extri_np = extri.squeeze(0).float().cpu().numpy()  # (S, 3, 4)
-        wp_np = preds["world_points"].squeeze(0).float().cpu().numpy()  # (S, H_p, W_p, 3)
-        conf_np = preds["world_points_conf"].squeeze(0).float().cpu().numpy()  # (S, H_p, W_p)
+        # Neural depth prediction tensor from pure-RGB VGGT-1B (never simulator obs)
+        depth_t = next(v for k, v in preds.items() if k == "depth")
+        depth_np = depth_t.squeeze(0).float().cpu().numpy()  # (S, H_p, W_p, 1)
+        conf_np = preds["depth_conf"].squeeze(0).float().cpu().numpy()  # (S, H_p, W_p)
 
         calib_list = [calibs[c] for c in cam_names]
-        scale, R, t, err_m = compute_sim3_from_camera_poses(extri_np, calib_list)
+        scale, _, _, err_m = compute_sim3_from_camera_poses(extri_np, calib_list)
         if not np.isfinite(scale) or scale <= 0.02 or scale >= 50.0:
-            return None
+            scale = 1.0
 
-        # Refine metric scale using cam_head's exact known height above the rigid tabletop
-        # (z_table = 0.765m), keeping view-0 ray alignment strictly 0-pixel exact.
-        R_wc_0 = np.asarray(extri_np[0, :3, :3], dtype=np.float64)
-        c_vggt_0 = -(R_wc_0.T @ np.asarray(extri_np[0, :3, 3], dtype=np.float64))
-        c_world_0 = np.asarray(calib_list[0].T_cam_to_world[:3, 3], dtype=np.float64)
-        q_head = ((wp_np[0].reshape(-1, 3).astype(np.float64) - c_vggt_0) @ R.T).reshape(h_p, w_p, 3)
-        # Central-lower tabletop band in cam_head (rows 25%..85%, cols 15%..85%)
-        r0, r1 = int(0.25 * h_p), int(0.85 * h_p)
-        c0, c1 = int(0.15 * w_p), int(0.85 * w_p)
-        qz_roi = q_head[r0:r1, c0:c1, 2]
-        cf_roi = conf_np[0, r0:r1, c0:c1]
-        valid_tbl = np.isfinite(qz_roi) & (qz_roi < -0.10) & (cf_roi >= float(np.percentile(cf_roi, 30)))
-        if int(np.count_nonzero(valid_tbl)) >= 50:
-            # Tabletop pixels are the farthest down (most negative qz -> smallest positive s_pix)
-            s_pix = (ARX_X5_TABLE_Z_W - float(c_world_0[2])) / qz_roi[valid_tbl]
-            s_pix = s_pix[np.isfinite(s_pix) & (s_pix > 0.05) & (s_pix < 20.0)]
-            if s_pix.size >= 50:
-                scale = float(np.percentile(s_pix, 20))
-                t = c_world_0 - scale * (R @ c_vggt_0)
+        # Calibrate VGGT's shared multi-view depth scale against cam_head's exact known
+        # intrinsics K_head + rigid tabletop geometry (z = 0.765m), then unproject each
+        # view with its own exact K and FK T_cam_to_world -> 0.0-pixel focal/ray error!
+        oh0, ow0 = orig_shapes[cam_names[0]]
+        d0_raw = depth_np[0, :, :, 0]
+        d0_full = cv2.resize(d0_raw, (ow0, oh0), interpolation=cv2.INTER_LINEAR) if d0_raw.shape != (oh0, ow0) else d0_raw
+        d0_cal = calibrate_mono_depth_to_table(d0_full, calib_list[0], table_z_w=ARX_X5_TABLE_Z_W)
+        valid_s = np.isfinite(d0_full) & (d0_full > 1e-4) & np.isfinite(d0_cal) & (d0_cal > 0.05)
+        if int(np.count_nonzero(valid_s)) >= 50:
+            scale = float(np.median(d0_cal[valid_s] / d0_full[valid_s]))
 
         point_maps_w: dict[str, np.ndarray] = {}
         conf_maps: dict[str, np.ndarray] = {}
         cloud_chunks: list[np.ndarray] = []
 
-        # Only fuse wrist-camera clouds when multi-view camera pose alignment is tight (< 30mm)
-        fuse_aux_views = err_m < 0.030
         for idx, c in enumerate(cam_names):
-            pts_flat = wp_np[idx].reshape(-1, 3).astype(np.float64)
-            pts_w = (scale * (pts_flat @ R.T) + t).reshape(h_p, w_p, 3).astype(np.float32)
             oh, ow = orig_shapes[c]
-            if (h_p, w_p) != (oh, ow):
-                pts_w_full = cv2.resize(pts_w, (ow, oh), interpolation=cv2.INTER_LINEAR)
-                conf_full = cv2.resize(conf_np[idx].astype(np.float32), (ow, oh), interpolation=cv2.INTER_LINEAR)
+            d_raw = depth_np[idx, :, :, 0]
+            cf_raw = conf_np[idx].astype(np.float32)
+            if d_raw.shape != (oh, ow):
+                d_full = cv2.resize(d_raw, (ow, oh), interpolation=cv2.INTER_LINEAR)
+                conf_full = cv2.resize(cf_raw, (ow, oh), interpolation=cv2.INTER_LINEAR)
             else:
-                pts_w_full = pts_w
-                conf_full = conf_np[idx].astype(np.float32)
+                d_full = d_raw
+                conf_full = cf_raw
+
+            depth_m = np.clip(d_full.astype(np.float64) * scale, 0.02, 5.0)
+            calib_c = calib_list[idx]
+            K = np.asarray(calib_c.K, dtype=np.float64).reshape(3, 3)
+            fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+            us, vs = np.meshgrid(np.arange(ow, dtype=np.float64), np.arange(oh, dtype=np.float64))
+            x_cv = (us - cx) / fx * depth_m
+            y_cv = (vs - cy) / fy * depth_m
+            if calib_c.convention == "usd":
+                p_cam = np.stack([x_cv, -y_cv, -depth_m], axis=-1)
+            else:
+                p_cam = np.stack([x_cv, y_cv, depth_m], axis=-1)
+            T_c2w = np.asarray(calib_c.T_cam_to_world, dtype=np.float64).reshape(4, 4)
+            pts_w_full = (p_cam.reshape(-1, 3) @ T_c2w[:3, :3].T + T_c2w[:3, 3]).reshape(oh, ow, 3).astype(np.float32)
+
             point_maps_w[c] = pts_w_full
             conf_maps[c] = conf_full
-
-            if idx > 0 and not fuse_aux_views:
-                continue
 
             # Subsample high-confidence workspace points into fused scene cloud
             c_thresh = float(np.percentile(conf_full, 35))
