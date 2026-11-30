@@ -610,6 +610,13 @@ class KeyposeAgentLoop:
         if mem_snap.get("plan") or mem_snap.get("kv") or mem_snap.get("events"):
             anchor_lines.append(f"\n## Working Memory\n{json.dumps(mem_snap, ensure_ascii=False)}")
 
+        py_vars = self.sandbox.summarize_vars()
+        if py_vars:
+            anchor_lines.append(
+                "\n## Persistent Python Cell Variables (still live in `run_python`)\n"
+                + json.dumps(py_vars, ensure_ascii=False)
+            )
+
         anchor_content: list[dict[str, Any]] = [{"type": "text", "text": "\n".join(anchor_lines)}]
         if self._demo_image_blocks:
             anchor_content.extend(self._demo_image_blocks)

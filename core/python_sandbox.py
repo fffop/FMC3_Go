@@ -20,7 +20,9 @@ import json
 import math
 import statistics
 import sys
+import time
 import traceback
+import types
 from contextlib import redirect_stdout
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
@@ -45,7 +47,7 @@ from core.vision_tools import (
     pixel_to_world_ray,
 )
 
-_ALLOWED_IMPORTS = frozenset({"math", "json", "collections", "itertools", "statistics", "numpy"})
+_ALLOWED_IMPORTS = frozenset({"math", "json", "collections", "itertools", "statistics", "numpy", "time"})
 _FORBIDDEN_CALLS = frozenset({
     "eval", "exec", "compile", "open", "__import__",
     "getattr", "setattr", "delattr", "globals", "locals", "vars", "input", "breakpoint",
@@ -87,6 +89,12 @@ def _safe_import(name: str, globals_d: Any = None, locals_d: Any = None, fromlis
     root = name.split(".")[0]
     if root not in _ALLOWED_IMPORTS:
         raise ImportError(f"Import of {name!r} is not permitted in the robot sandbox")
+    safe_time = types.SimpleNamespace(
+        time=time.time,
+        monotonic=time.monotonic,
+        perf_counter=time.perf_counter,
+        sleep=lambda _s: None,
+    )
     mod_map = {
         "math": math,
         "json": json,
@@ -94,6 +102,7 @@ def _safe_import(name: str, globals_d: Any = None, locals_d: Any = None, fromlis
         "itertools": itertools,
         "statistics": statistics,
         "numpy": np,
+        "time": safe_time,
     }
     return mod_map[root]
 
@@ -524,6 +533,30 @@ class PythonCellSandbox:
             "json": json,
             "memory": {},
         }
+
+    def summarize_vars(self, max_vars: int = 24, max_val_chars: int = 160) -> dict[str, str]:
+        """Returns compact previews of user-defined Python cell variables for context continuity."""
+        skip = {"__builtins__", "np", "math", "json", "memory", "robot"}
+        out: dict[str, str] = {}
+        for k, v in self._ns.items():
+            if k in skip or k.startswith("_") or callable(v) or isinstance(v, (types.ModuleType, types.SimpleNamespace)):
+                continue
+            if len(out) >= max_vars:
+                break
+            try:
+                if isinstance(v, dict) and "xyz_world" in v:
+                    s = json.dumps(
+                        {fk: v[fk] for fk in ("ok", "xyz_world", "z_top_w", "recommended_grasp_yaw_deg") if fk in v},
+                        ensure_ascii=False,
+                    )
+                else:
+                    s = repr(v)
+            except Exception:
+                s = f"<{type(v).__name__}>"
+            if len(s) > max_val_chars:
+                s = s[:max_val_chars] + "..."
+            out[str(k)] = s
+        return out
 
     def execute_cell(
         self,
