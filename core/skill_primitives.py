@@ -253,25 +253,41 @@ class ManipulationSkills:
         use_yaw = float(yaw_deg) if yaw_deg is not None else float(cur_gp.yaw_deg)
 
         held_off = self._held_bottom_offset_m.get(arm, 0.025)
-        z_safe = min(1.08, max(cur_gp.z, dest_z_top + held_off + 0.10, 0.93))
+        # Keep transit height inside ARX X5's optimal 6-DoF horizontal reach envelope (~0.89-0.94m)
+        z_safe = min(0.94, max(dest_z_top + held_off + 0.075, 0.89))
         z_place = max(ARX_X5_TABLE_Z_W + held_off, dest_z_top + 0.012) + float(z_offset_m)
         z_place = min(z_safe - 0.02, z_place)
 
         # 1. Level TCP transit at safe clearance (never tilts/flips held object!)
-        kp_raise = KeyposeStep(
-            left={"z": z_safe, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": use_yaw} if arm == "left" else None,
-            right={"z": z_safe, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": use_yaw} if arm == "right" else None,
-            mode="cartesian",
-            speed="normal",
-        )
-        kp_transit = KeyposeStep(
-            left={"x": dx, "y": dy, "z": z_safe, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": use_yaw} if arm == "left" else None,
-            right={"x": dx, "y": dy, "z": z_safe, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": use_yaw} if arm == "right" else None,
-            mode="joint",  # Executor automatically uses orientation-preserving cartesian while holding!
-            speed="slow",
-        )
-        rep_t, cur_obs = self._run_kps([kp_raise, kp_transit], cur_obs, step_fn, is_done_fn)
-        total_steps += rep_t.total_env_steps
+        # If high transit is outside 6-DoF IK envelope at extended reach, retry with slightly
+        # lower clearance (still above held_off + dest_z_top) or neutral yaw=0.
+        transit_candidates = [
+            (z_safe, use_yaw),
+            (max(z_place + 0.03, z_safe - 0.035), use_yaw),
+            (max(z_place + 0.03, z_safe - 0.035), 0.0),
+        ]
+        rep_t = None
+        for cand_z, cand_yaw in transit_candidates:
+            kp_raise = KeyposeStep(
+                left={"z": cand_z, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": cand_yaw} if arm == "left" else None,
+                right={"z": cand_z, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": cand_yaw} if arm == "right" else None,
+                mode="cartesian",
+                speed="normal",
+            )
+            kp_transit = KeyposeStep(
+                left={"x": dx, "y": dy, "z": cand_z, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": cand_yaw} if arm == "left" else None,
+                right={"x": dx, "y": dy, "z": cand_z, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": cand_yaw} if arm == "right" else None,
+                mode="joint",  # Executor automatically uses orientation-preserving cartesian while holding!
+                speed="slow",
+            )
+            rep_t, cur_obs = self._run_kps([kp_raise, kp_transit], cur_obs, step_fn, is_done_fn)
+            total_steps += rep_t.total_env_steps
+            if rep_t.status == "reached":
+                z_safe = cand_z
+                break
+            if rep_t.status != "ik_failed":
+                break
+        assert rep_t is not None
         if rep_t.status != "reached":
             return {
                 "ok": False,
