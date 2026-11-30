@@ -72,20 +72,25 @@ def _wrap_yaw_90(deg: float) -> float:
     return d
 
 
-def _filter_object_points(pts: np.ndarray) -> np.ndarray:
+def _filter_object_points(
+    pts: np.ndarray, normals: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray | None]:
     """Removes gross depth-edge / background outliers via IQR in XY and percentile in Z."""
     arr = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
-    arr = arr[np.all(np.isfinite(arr), axis=1)]
+    finite = np.all(np.isfinite(arr), axis=1)
+    arr = arr[finite]
+    nrm = np.asarray(normals, dtype=np.float64).reshape(-1, 3)[finite] if normals is not None else None
     if len(arr) < 12:
-        return arr
+        return arr, nrm
     med_xy = np.median(arr[:, :2], axis=0)
     dist_xy = np.linalg.norm(arr[:, :2] - med_xy, axis=1)
     q75, q25 = np.percentile(dist_xy, [75, 25])
     iqr = max(float(q75 - q25), 0.015)
     z_lo, z_hi = np.percentile(arr[:, 2], [2, 98])
     keep = (dist_xy <= float(q75) + 2.2 * iqr) & (arr[:, 2] >= float(z_lo) - 0.01) & (arr[:, 2] <= float(z_hi) + 0.01)
-    filtered = arr[keep]
-    return filtered if len(filtered) >= 12 else arr
+    if int(np.count_nonzero(keep)) >= 12:
+        return arr[keep], (nrm[keep] if nrm is not None else None)
+    return arr, nrm
 
 
 def estimate_outward_normals(pts: np.ndarray, k: int = 16) -> np.ndarray:
@@ -117,6 +122,7 @@ def synthesize_topdown_grasp(
     cam_origin_w: np.ndarray | None = None,
     geom: GripperGeometry = GripperGeometry(),
     num_yaw_bins: int = 12,
+    obj_normals_w: np.ndarray | None = None,
 ) -> GraspCandidate | None:
     """Synthesizes the highest-scoring collision-free antipodal top-down grasp on a 3D point cloud.
 
@@ -124,7 +130,7 @@ def synthesize_topdown_grasp(
       At pitch=0, roll=0, yaw=0, the parallel fingers open along world X (`u_jaw = [-1, 0, 0]`).
       Rotating by `yaw_deg` about world +Z gives `u_jaw = [-cos(yaw), -sin(yaw), 0]`.
     """
-    pts = _filter_object_points(obj_points_w)
+    pts, pre_nrm = _filter_object_points(obj_points_w, obj_normals_w)
     if len(pts) < 12:
         return None
 
@@ -132,8 +138,14 @@ def synthesize_topdown_grasp(
     if len(pts) > 600:
         step = max(1, len(pts) // 600)
         pts = pts[::step][:600]
+        if pre_nrm is not None:
+            pre_nrm = pre_nrm[::step][:600]
 
-    normals = estimate_outward_normals(pts, k=14)
+    if pre_nrm is not None and len(pre_nrm) == len(pts) and np.all(np.isfinite(pre_nrm)):
+        norms = np.linalg.norm(pre_nrm, axis=1, keepdims=True)
+        normals = np.divide(pre_nrm, np.maximum(norms, 1e-9))
+    else:
+        normals = estimate_outward_normals(pts, k=14)
     z_bottom = max(geom.table_z_w, float(np.percentile(pts[:, 2], 5)))
     z_top = float(np.percentile(pts[:, 2], 95))
     height = max(0.010, z_top - z_bottom)

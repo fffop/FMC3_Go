@@ -630,7 +630,7 @@ class VisionToolkit:
             return VisionLocationResult(ok=False, query=query, note="vlm_point_fn not configured")
 
         rec = None
-        if self.multiview_fn is not None and head_calib is not None and len(views_rgb) >= 2:
+        if self.multiview_fn is not None and head_calib is not None and len(views_rgb) >= 1:
             try:
                 rec = self.multiview_fn(views_rgb, calibs)
             except Exception:
@@ -653,31 +653,38 @@ class VisionToolkit:
         H, W = head_img.shape[:2]
         u, v = norm_yx_to_pixel_uv(pt, W, H)
         pm_head = rec.point_maps_w["cam_head"]  # (H, W, 3)
+        nm_head = getattr(rec, "normal_maps_w", {}).get("cam_head")  # optional (H, W, 3)
 
-        # Gather 3D object points from SAM2 mask in VGGT's metric world point map
+        # Gather 3D object points (+ native surface normals if available, e.g. MoGe-2) from SAM2 mask
         obj_pts: np.ndarray | None = None
+        obj_nrms: np.ndarray | None = None
         if self.segment_fn is not None:
             mask = self.segment_fn(head_img, u, v)
             if mask is not None and mask.shape == (H, W):
                 m_pts = pm_head[mask].astype(np.float64)
-                m_pts = m_pts[np.all(np.isfinite(m_pts), axis=1)]
+                finite = np.all(np.isfinite(m_pts), axis=1)
+                m_pts = m_pts[finite]
                 if len(m_pts) >= 12:
-                    # Fuse wrist-camera points from rec.scene_points_w inside the object's 3D volume
-                    scene_pts = getattr(rec, "scene_points_w", None)
-                    if scene_pts is not None and len(scene_pts) > 0:
-                        lo_xy = np.percentile(m_pts[:, :2], 3, axis=0) - 0.012
-                        hi_xy = np.percentile(m_pts[:, :2], 97, axis=0) + 0.012
-                        lo_z = max(plane_z_w + 0.004, float(np.percentile(m_pts[:, 2], 3)) - 0.01)
-                        hi_z = float(np.percentile(m_pts[:, 2], 98)) + 0.015
-                        in_box = (
-                            (scene_pts[:, 0] >= lo_xy[0]) & (scene_pts[:, 0] <= hi_xy[0])
-                            & (scene_pts[:, 1] >= lo_xy[1]) & (scene_pts[:, 1] <= hi_xy[1])
-                            & (scene_pts[:, 2] >= lo_z) & (scene_pts[:, 2] <= hi_z)
-                        )
-                        extra = scene_pts[in_box].astype(np.float64)
-                        obj_pts = np.vstack([m_pts, extra]) if len(extra) > 0 else m_pts
-                    else:
+                    if nm_head is not None and nm_head.shape == (H, W, 3):
                         obj_pts = m_pts
+                        obj_nrms = nm_head[mask].astype(np.float64)[finite]
+                    else:
+                        # Fuse wrist-camera points from rec.scene_points_w inside the object's 3D volume
+                        scene_pts = getattr(rec, "scene_points_w", None)
+                        if scene_pts is not None and len(scene_pts) > 0:
+                            lo_xy = np.percentile(m_pts[:, :2], 3, axis=0) - 0.012
+                            hi_xy = np.percentile(m_pts[:, :2], 97, axis=0) + 0.012
+                            lo_z = max(plane_z_w + 0.004, float(np.percentile(m_pts[:, 2], 3)) - 0.01)
+                            hi_z = float(np.percentile(m_pts[:, 2], 98)) + 0.015
+                            in_box = (
+                                (scene_pts[:, 0] >= lo_xy[0]) & (scene_pts[:, 0] <= hi_xy[0])
+                                & (scene_pts[:, 1] >= lo_xy[1]) & (scene_pts[:, 1] <= hi_xy[1])
+                                & (scene_pts[:, 2] >= lo_z) & (scene_pts[:, 2] <= hi_z)
+                            )
+                            extra = scene_pts[in_box].astype(np.float64)
+                            obj_pts = np.vstack([m_pts, extra]) if len(extra) > 0 else m_pts
+                        else:
+                            obj_pts = m_pts
 
         if obj_pts is not None and len(obj_pts) >= 12:
             from core.grasp_synthesizer import GripperGeometry, synthesize_topdown_grasp
@@ -687,8 +694,10 @@ class VisionToolkit:
                 scene_points_w=getattr(rec, "scene_points_w", None),
                 cam_origin_w=head_calib.T_cam_to_world[:3, 3] if head_calib is not None else None,
                 geom=GripperGeometry(table_z_w=plane_z_w),
+                obj_normals_w=obj_nrms,
             )
             if cand is not None:
+                is_moge = nm_head is not None
                 return VisionLocationResult(
                     ok=True,
                     query=query,
@@ -702,8 +711,8 @@ class VisionToolkit:
                     collision_free=bool(cand.collision_free),
                     contact_left_w=(float(cand.contact_left_w[0]), float(cand.contact_left_w[1]), float(cand.contact_left_w[2])),
                     contact_right_w=(float(cand.contact_right_w[0]), float(cand.contact_right_w[1]), float(cand.contact_right_w[2])),
-                    method="vggt_multiview_antipodal",
-                    note=f"cam_align_err={rec.cam_align_err_m*1000:.1f}mm",
+                    method="moge2_antipodal" if is_moge else "vggt_multiview_antipodal",
+                    note=f"scale={getattr(rec, 'metric_scale', 1.0):.3f}" if is_moge else f"cam_align_err={rec.cam_align_err_m*1000:.1f}mm",
                 )
 
         # Fallback to median patch in VGGT head point map

@@ -723,7 +723,7 @@ class KeyposeAgentLoop:
                                 for c in ("cam_head", "cam_left_wrist", "cam_right_wrist")
                                 if c in obs.get("vision", {}) and obs["vision"][c].get("color") is not None
                             }
-                            if self.vision.multiview_fn is not None and len(views_rgb) >= 2:
+                            if self.vision.multiview_fn is not None and len(views_rgb) >= 1:
                                 loc = self.vision.locate_3d_multiview(
                                     views_rgb, calibs_cur, query, plane_z_w=plane_z
                                 )

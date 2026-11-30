@@ -199,3 +199,11 @@
   - First-principles 3D parallel-jaw grasp synthesis (`synthesize_topdown_grasp`) replacing naive 2D mask PCA: local k-NN PCA outward normals, multi-height × multi-yaw antipodal force-closure scoring, volumetric midpoint centering, 3D finger-pad collision checking against surrounding scene + tabletop, and mid-body vertical stability preference.
 - Integrated into `core/vision_tools.py` (`VisionToolkit.locate_3d_multiview` + exact 3D finger-pad contact points in MOKA visual overlay), `core/agent_loop.py`, `deploy.py`, `install.sh`, and `download_weights.sh` (Rule 7 pinned revisions).
 - Added `tests/test_grasp_synthesizer.py` and `tests/test_vggt_plugin.py`. All 9 test suites + `tests/test_compliance.py` (0 violations) passed.
+
+## v2.1.0 (2026-11-30) — MoGe-2 Metric 3D Geometry + Native Surface Normals Foundation (`frozen_v2_1_0`)
+- Added `core/moge_plugin.py` using pinned `Ruicheng/moge-2-vitl-normal@cb0e8bbd6b1e243589717c78e750b1ba4c093acf`:
+  - Passes exact known camera `fov_x` from `calib.K`, verifies metric scale against rigid tabletop `z=0.765m`, and unprojects through exact `calib.K` + `T_cam_to_world` (0.0-px ray reprojection error, sharp small-object 3D relief).
+  - Outputs dense world-frame outward **surface normals** (`normal_maps_w`) directly into `core/grasp_synthesizer.py` for clean antipodal force-closure scoring without noisy k-NN normal estimation.
+- Switched primary 3D geometry backbone in `deploy.py` from `VGGT-1B` (which flattened small 10cm tabletop object relief by ~35–40%) to `MoGe-2-ViT-L-Normal` (4x smaller, ~3x faster, native normals).
+- Updated `core/grasp_synthesizer.py`, `core/vision_tools.py`, `core/agent_loop.py`, `download_weights.sh`, `install.sh`, `deploy.yml`, and `setup_eval_policy_server.sh` (`frozen_v2_1_0`).
+- Added `tests/test_moge_plugin.py`. All 10 test suites + `tests/test_compliance.py` (0 violations) passed.

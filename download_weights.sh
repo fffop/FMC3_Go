@@ -27,10 +27,10 @@ MODELS = [
         None,
     ),
     (
-        "facebook/VGGT-1B",
-        "860abec7937da0a4c03c41d3c269c366e82abdf9",
-        weights_dir / "vggt-1b",
-        ["config.json", "model.safetensors"],
+        "Ruicheng/moge-2-vitl-normal",
+        "cb0e8bbd6b1e243589717c78e750b1ba4c093acf",
+        weights_dir / "moge-2-vitl-normal",
+        None,
     ),
 ]
 
