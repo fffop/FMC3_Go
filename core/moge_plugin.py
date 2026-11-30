@@ -20,7 +20,8 @@ from typing import Any, Mapping
 import numpy as np
 
 from core.mono_depth_plugin import calibrate_mono_depth_to_table
-from core.vision_tools import ARX_X5_TABLE_Z_W, CameraCalibration
+from core.pose_math import DEFAULT_GEOMETRY
+from core.vision_tools import CameraCalibration
 
 DEFAULT_MOGE_MODEL_ID = "Ruicheng/moge-2-vitl-normal"
 POLICY_ROOT = Path(__file__).resolve().parents[1]
@@ -51,7 +52,7 @@ def points_cv_to_world(
     points_cv: np.ndarray,
     calib: CameraCalibration,
     normals_cv: np.ndarray | None = None,
-    table_z_w: float = ARX_X5_TABLE_Z_W,
+    table_z_w: float = DEFAULT_GEOMETRY.table_z_w,
     calibrate_table_scale: bool = True,
 ) -> tuple[np.ndarray, np.ndarray | None, float]:
     """Transforms OpenCV-frame metric 3D point map (+ optional normals) into RoboDojo world frame.
@@ -176,18 +177,22 @@ class MoGe2GeometryEstimator:
         mask_ok = out["mask"].bool().cpu().numpy() if "mask" in out and out["mask"] is not None else np.isfinite(pts_cv[:, :, 2])
 
         pts_w, nrm_w, scale = points_cv_to_world(
-            pts_cv, head_calib, normals_cv=nrm_cv, table_z_w=ARX_X5_TABLE_Z_W, calibrate_table_scale=True
+            pts_cv, head_calib, normals_cv=nrm_cv, table_z_w=DEFAULT_GEOMETRY.table_z_w, calibrate_table_scale=True
         )
 
         # Build workspace scene cloud for 3D parallel-jaw collision checks
+        x_lo, x_hi = DEFAULT_GEOMETRY.workspace_x_bounds
+        y_lo, y_hi = DEFAULT_GEOMETRY.workspace_y_bounds
+        z_lo, z_hi = DEFAULT_GEOMETRY.workspace_z_bounds
         valid = (
             mask_ok
             & np.all(np.isfinite(pts_w), axis=2)
-            & (pts_w[:, :, 2] >= 0.70)
-            & (pts_w[:, :, 2] <= 1.35)
-            & (np.abs(pts_w[:, :, 0]) <= 0.65)
-            & (pts_w[:, :, 1] >= -0.55)
-            & (pts_w[:, :, 1] <= 0.55)
+            & (pts_w[:, :, 2] >= z_lo)
+            & (pts_w[:, :, 2] <= z_hi)
+            & (pts_w[:, :, 0] >= x_lo)
+            & (pts_w[:, :, 0] <= x_hi)
+            & (pts_w[:, :, 1] >= y_lo)
+            & (pts_w[:, :, 1] <= y_hi)
         )
         pts_valid = pts_w[valid]
         if len(pts_valid) > max_scene_points:

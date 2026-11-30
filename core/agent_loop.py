@@ -67,7 +67,7 @@ FROZEN_SYSTEM_PROMPT = """You are a general-purpose bimanual robot manipulation 
    - `pick_object(arm, target_query)`: automatically performs coarse 3D localization, eye-in-hand wrist-camera visual servoing (< 3mm centering), slow vertical descent, grasp, and lift verification.
    - `place_object(arm, target_query, target_xyz=None)`: automatically performs orientation-preserving level transit (never tilts or flips held objects), gentle descent, release, and vertical retract. Pass pre-located `target_xyz` whenever available to avoid arm self-occlusion.
    - `push_or_slide(arm, target_query, delta_xyz)`: linear contact pushing, sliding, or pressing.
-   - Choose `arm="left"` for objects on the left side (`x <= 0.05`) and `arm="right"` for objects on the right side (`x > 0.05`).
+   - Choose the arm closer to the target object (left arm for objects on the left side, right arm for objects on the right side).
 4. Use `execute_keyposes` as the general low-level 6-DoF tool for non-standard motions (e.g., returning arms to initial pose, pouring, rotating, bimanual handover, or custom offsets).
 5. Use `locate_3d` and `crop_zoom` whenever you need explicit 3D coordinates or close visual inspection.
 6. After each skill or `execute_keyposes` call, inspect `status`, `gripper_contact`, and the updated camera views to verify progress; if a grasp misses or stalls, recover cleanly within this episode.

@@ -20,7 +20,8 @@ import cv2
 import numpy as np
 
 from core.mono_depth_plugin import calibrate_mono_depth_to_table
-from core.vision_tools import ARX_X5_TABLE_Z_W, CameraCalibration
+from core.pose_math import DEFAULT_GEOMETRY
+from core.vision_tools import CameraCalibration
 
 DEFAULT_VGGT_MODEL_ID = "facebook/VGGT-1B"
 DEFAULT_VGGT_REVISION = "860abec7937da0a4c03c41d3c269c366e82abdf9"
@@ -234,7 +235,7 @@ class VGGTMultiViewReconstructor:
         oh0, ow0 = orig_shapes[cam_names[0]]
         d0_raw = depth_np[0, :, :, 0]
         d0_full = cv2.resize(d0_raw, (ow0, oh0), interpolation=cv2.INTER_LINEAR) if d0_raw.shape != (oh0, ow0) else d0_raw
-        d0_cal = calibrate_mono_depth_to_table(d0_full, calib_list[0], table_z_w=ARX_X5_TABLE_Z_W)
+        d0_cal = calibrate_mono_depth_to_table(d0_full, calib_list[0], table_z_w=DEFAULT_GEOMETRY.table_z_w)
         valid_s = np.isfinite(d0_full) & (d0_full > 1e-4) & np.isfinite(d0_cal) & (d0_cal > 0.05)
         if int(np.count_nonzero(valid_s)) >= 50:
             scale = float(np.median(d0_cal[valid_s] / d0_full[valid_s]))
@@ -273,13 +274,17 @@ class VGGTMultiViewReconstructor:
 
             # Subsample high-confidence workspace points into fused scene cloud
             c_thresh = float(np.percentile(conf_full, 35))
+            x_lo, x_hi = DEFAULT_GEOMETRY.workspace_x_bounds
+            y_lo, y_hi = DEFAULT_GEOMETRY.workspace_y_bounds
+            z_lo, z_hi = DEFAULT_GEOMETRY.workspace_z_bounds
             valid = (
                 (conf_full >= c_thresh)
-                & (pts_w_full[:, :, 2] >= 0.70)
-                & (pts_w_full[:, :, 2] <= 1.35)
-                & (np.abs(pts_w_full[:, :, 0]) <= 0.65)
-                & (pts_w_full[:, :, 1] >= -0.55)
-                & (pts_w_full[:, :, 1] <= 0.55)
+                & (pts_w_full[:, :, 2] >= z_lo)
+                & (pts_w_full[:, :, 2] <= z_hi)
+                & (pts_w_full[:, :, 0] >= x_lo)
+                & (pts_w_full[:, :, 0] <= x_hi)
+                & (pts_w_full[:, :, 1] >= y_lo)
+                & (pts_w_full[:, :, 1] <= y_hi)
             )
             pts_valid = pts_w_full[valid]
             if len(pts_valid) > 0:

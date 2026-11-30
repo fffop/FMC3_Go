@@ -124,6 +124,9 @@ class ExecutorConfig:
     stall_joint_progress_rad: float = 0.005
     # Abort remaining transport/release steps when a close->open batch closes empty
     abort_on_empty_grasp: bool = True
+    # Proprioceptive gripper contact classification thresholds (normalized [0, 1])
+    gripper_closed_cmd_thresh: float = 0.15
+    gripper_empty_meas_thresh: float = 0.03
     reached_pos_tol_m: float = 0.008
     reached_ang_tol_deg: float = 3.0
 
@@ -372,7 +375,11 @@ class KeyposeMotionExecutor:
                     # cartesian straight-line motion so a held cup/bowl is never tilted or flipped
                     # by unconstrained joint-space wrist arcs; fall back to joint if cartesian IK fails.
                     seg_mode = kp.mode
-                    if seg_mode == "joint" and self._last_gripper_cmd[arm] <= 0.15 and cur_g[arm] >= 0.03:
+                    if (
+                        seg_mode == "joint"
+                        and self._last_gripper_cmd[arm] <= self.cfg.gripper_closed_cmd_thresh
+                        and cur_g[arm] >= self.cfg.gripper_empty_meas_thresh
+                    ):
                         cart_traj, cart_f7, _ = self._plan_single_arm_segment(
                             arm, cur_q[arm], cur_f7[arm], target_f7[arm], "cartesian", kp.speed
                         )
@@ -527,10 +534,12 @@ class KeyposeMotionExecutor:
                 for arm, req_g in (("left", kp.left_gripper), ("right", kp.right_gripper)):
                     if req_g is None:
                         continue
-                    was_open = prev_g_cmd[arm] > 0.15
-                    now_closed = g_targets[arm] <= 0.15
+                    was_open = prev_g_cmd[arm] > self.cfg.gripper_closed_cmd_thresh
+                    now_closed = g_targets[arm] <= self.cfg.gripper_closed_cmd_thresh
                     if was_open and now_closed:
-                        contact_state = "closed_empty" if post_g[arm] < 0.03 else "holding"
+                        contact_state = (
+                            "closed_empty" if post_g[arm] < self.cfg.gripper_empty_meas_thresh else "holding"
+                        )
                         grasp_events.append({
                             "keypose_idx": kp_idx,
                             "arm": arm,
@@ -543,7 +552,10 @@ class KeyposeMotionExecutor:
                             # Early-abort only when a later keypose in this batch opens the same arm
                             # (pick-transport-release batch), so closing a fist to push never false-aborts.
                             has_later_release = any(
-                                (getattr(later_kp, f"{arm}_gripper") is not None and float(getattr(later_kp, f"{arm}_gripper")) > 0.15)
+                                (
+                                    getattr(later_kp, f"{arm}_gripper") is not None
+                                    and float(getattr(later_kp, f"{arm}_gripper")) > self.cfg.gripper_closed_cmd_thresh
+                                )
                                 for later_kp in keyposes[kp_idx + 1 :]
                             )
                             if has_later_release:
@@ -593,8 +605,8 @@ class KeyposeMotionExecutor:
         contact: dict[str, str] = {}
         for arm in ARMS:
             cmd = self._last_gripper_cmd[arm]
-            if cmd <= 0.15:
-                contact[arm] = "closed_empty" if gs[arm] < 0.03 else "holding"
+            if cmd <= self.cfg.gripper_closed_cmd_thresh:
+                contact[arm] = "closed_empty" if gs[arm] < self.cfg.gripper_empty_meas_thresh else "holding"
             else:
                 contact[arm] = "open"
         return ExecutionReport(

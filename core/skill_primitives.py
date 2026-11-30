@@ -12,6 +12,7 @@ eye-in-hand alignment (System 1):
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 import numpy as np
@@ -26,12 +27,28 @@ from core.pose_math import (
     validate_grasp_pose,
 )
 from core.vision_tools import (
-    ARX_X5_TABLE_Z_W,
     CameraCalibration,
     VisionToolkit,
     build_arx_x5_calibrations,
 )
 from core.visual_servo import EyeInHandVisualServo
+
+
+@dataclass(frozen=True)
+class SkillConfig:
+    """Universal relative geometric clearances for closed-loop manipulation skills."""
+
+    min_table_clearance_m: float = 0.012
+    top_rim_inset_m: float = 0.010
+    hover_clearance_m: float = 0.10
+    min_hover_clearance_m: float = 0.025
+    transit_clearance_m: float = 0.075
+    min_transit_clearance_m: float = 0.030
+    default_place_clearance_m: float = 0.010
+    default_held_bottom_offset_m: float = 0.025
+    max_held_bottom_offset_m: float = 0.080
+    ik_search_step_m: float = 0.025
+    neutral_yaw_tol_deg: float = 5.0
 
 
 class ManipulationSkills:
@@ -43,33 +60,42 @@ class ManipulationSkills:
         vision: VisionToolkit,
         servo: EyeInHandVisualServo,
         geom: EmbodimentGeometry = DEFAULT_GEOMETRY,
+        cfg: SkillConfig = SkillConfig(),
     ) -> None:
         self.executor = executor
         self.vision = vision
         self.servo = servo
         self.geom = geom
+        self.cfg = cfg
         # Ephemeral per-episode proprioceptive height offset of currently held object (wiped on reset)
-        self._held_bottom_offset_m: dict[str, float] = {"left": 0.025, "right": 0.025}
+        self._held_bottom_offset_m: dict[str, float] = {
+            "left": cfg.default_held_bottom_offset_m,
+            "right": cfg.default_held_bottom_offset_m,
+        }
 
     def reset(self) -> None:
-        self._held_bottom_offset_m = {"left": 0.025, "right": 0.025}
+        self._held_bottom_offset_m = {
+            "left": self.cfg.default_held_bottom_offset_m,
+            "right": self.cfg.default_held_bottom_offset_m,
+        }
 
     def _locate_coarse(
         self,
         query: str,
         obs: Mapping[str, Any],
         calibs: Mapping[str, CameraCalibration],
-        plane_z_w: float = ARX_X5_TABLE_Z_W,
+        plane_z_w: float | None = None,
     ) -> Any:
+        pz = self.geom.table_z_w if plane_z_w is None else float(plane_z_w)
         views_rgb = {
             c: obs["vision"][c]["color"]
             for c in ("cam_head", "cam_left_wrist", "cam_right_wrist")
             if c in obs.get("vision", {}) and obs["vision"][c].get("color") is not None
         }
         if self.vision.multiview_fn is not None and len(views_rgb) >= 1:
-            return self.vision.locate_3d_multiview(views_rgb, calibs, query, plane_z_w=plane_z_w)
+            return self.vision.locate_3d_multiview(views_rgb, calibs, query, plane_z_w=pz)
         head_img = obs.get("vision", {}).get("cam_head", {}).get("color")
-        return self.vision.locate_on_plane(head_img, query, calib=calibs.get("cam_head"), plane_z_w=plane_z_w)
+        return self.vision.locate_on_plane(head_img, query, calib=calibs.get("cam_head"), plane_z_w=pz)
 
     def _find_reachable_clearance_pose(
         self,
@@ -84,10 +110,10 @@ class ManipulationSkills:
         """Searches via planner.solve_ik (1ms pure kinematics) for the highest IK-reachable
         clearance height in [z_min, z_preferred] without hardcoding an upper z cap."""
         cur_q = np.asarray(obs["state"][f"{arm}_arm_joint_state"], dtype=np.float64).reshape(-1)
-        z_hi = max(z_preferred, z_min)
-        n_steps = max(1, int(round((z_hi - z_min) / 0.025)))
+        z_hi = min(self.geom.max_world_z_m, max(z_preferred, z_min))
+        n_steps = max(1, int(round((z_hi - z_min) / max(self.cfg.ik_search_step_m, 1e-3))))
         z_cands = [z_hi - i * ((z_hi - z_min) / n_steps) for i in range(n_steps + 1)]
-        yaw_cands = [preferred_yaw] if abs(preferred_yaw) < 5.0 else [preferred_yaw, 0.0]
+        yaw_cands = [preferred_yaw] if abs(preferred_yaw) < self.cfg.neutral_yaw_tol_deg else [preferred_yaw, 0.0]
 
         for yaw_c in yaw_cands:
             for z_c in z_cands:
@@ -151,9 +177,12 @@ class ManipulationSkills:
         x0, y0, z0 = loc.xyz_world
         z_top = float(loc.z_top_w) if loc.z_top_w is not None else float(z0)
         use_yaw = float(yaw_deg) if yaw_deg is not None else float(loc.recommended_grasp_yaw_deg or 0.0)
-        z_grasp = max(ARX_X5_TABLE_Z_W + 0.012, min(z_top - 0.010, float(z0)) + float(grasp_z_offset_m))
-        z_hover_pref = max(0.90, z_top + 0.105)
-        z_hover_min = max(z_top + 0.045, z_grasp + 0.06)
+        z_grasp = max(
+            self.geom.table_z_w + self.cfg.min_table_clearance_m,
+            min(z_top - self.cfg.top_rim_inset_m, float(z0)) + float(grasp_z_offset_m),
+        )
+        z_hover_pref = z_top + self.cfg.hover_clearance_m
+        z_hover_min = z_top + self.cfg.min_hover_clearance_m
         z_hover, use_yaw = self._find_reachable_clearance_pose(
             arm, x0, y0, z_hover_pref, z_hover_min, use_yaw, cur_obs
         )
@@ -183,12 +212,13 @@ class ManipulationSkills:
             }, cur_obs
 
         # 3. Close-range eye-in-hand wrist-camera visual servoing (< 3mm XY centering)
+        # Project wrist rays onto the visible upper-mid body plane 0.5*(z_grasp + z_top)
         servo_info: dict[str, Any] = {"skipped": True}
         if use_wrist_servo and not (is_done_fn is not None and is_done_fn()):
             s_res, cur_obs = self.servo.center_over_target(
                 arm=arm,
                 target_query=target_query,
-                z_plane_w=z_grasp,
+                z_plane_w=0.5 * (z_grasp + z_top),
                 obs=cur_obs,
                 step_fn=step_fn,
                 is_done_fn=is_done_fn,
@@ -225,7 +255,10 @@ class ManipulationSkills:
         contact = rep_g.gripper_contact.get(arm, "unknown")
         picked_ok = (rep_g.status == "reached") and (contact == "holding")
         if picked_ok:
-            self._held_bottom_offset_m[arm] = max(0.012, min(0.08, z_grasp - ARX_X5_TABLE_Z_W))
+            self._held_bottom_offset_m[arm] = max(
+                self.cfg.min_table_clearance_m,
+                min(self.cfg.max_held_bottom_offset_m, z_grasp - self.geom.table_z_w),
+            )
 
         return {
             "ok": picked_ok,
@@ -292,14 +325,20 @@ class ManipulationSkills:
         cur_gp = flange_pose7_to_grasp_pose(f7, geom=self.geom)
         use_yaw = float(yaw_deg) if yaw_deg is not None else float(cur_gp.yaw_deg)
 
-        held_off = self._held_bottom_offset_m.get(arm, 0.025)
-        z_place = max(ARX_X5_TABLE_Z_W + held_off, dest_z_top + 0.012) + float(z_offset_m)
-        z_pref = max(cur_gp.z, dest_z_top + held_off + 0.075, z_place + 0.07)
-        z_min_transit = max(dest_z_top + held_off + 0.03, z_place + 0.03)
+        held_off = self._held_bottom_offset_m.get(arm, self.cfg.default_held_bottom_offset_m)
+        z_place = max(
+            self.geom.table_z_w + held_off,
+            dest_z_top + self.cfg.min_table_clearance_m,
+        ) + float(z_offset_m)
+        z_pref = max(cur_gp.z, dest_z_top + held_off + self.cfg.transit_clearance_m, z_place + self.cfg.transit_clearance_m)
+        z_min_transit = max(
+            dest_z_top + held_off + self.cfg.min_transit_clearance_m,
+            z_place + self.cfg.min_transit_clearance_m,
+        )
         z_safe, use_yaw = self._find_reachable_clearance_pose(
             arm, dx, dy, z_pref, z_min_transit, use_yaw, cur_obs
         )
-        z_place = min(z_safe - 0.02, z_place)
+        z_place = min(z_safe - self.cfg.min_table_clearance_m, z_place)
 
         # 1. Level TCP transit at IK-verified clearance height (never tilts/flips held object!)
         kp_raise = KeyposeStep(
@@ -429,8 +468,10 @@ class ManipulationSkills:
 
         x0, y0, z0 = loc.xyz_world
         z_top = float(loc.z_top_w) if loc.z_top_w is not None else float(z0)
-        z_hover = min(1.06, max(0.90, z_top + 0.10))
-        z_contact = max(ARX_X5_TABLE_Z_W + 0.012, float(z0))
+        z_hover, _ = self._find_reachable_clearance_pose(
+            arm, x0, y0, z_top + self.cfg.hover_clearance_m, z_top + self.cfg.min_hover_clearance_m, 0.0, cur_obs
+        )
+        z_contact = max(self.geom.table_z_w + self.cfg.min_table_clearance_m, float(z0))
         dx, dy, dz = (float(delta_xyz[0]), float(delta_xyz[1]), float(delta_xyz[2]))
         g_cmd = 0.0 if closed_gripper else 1.0
 
@@ -451,8 +492,8 @@ class ManipulationSkills:
                 speed="slow",
             ),
             KeyposeStep(
-                left={"x": x0 + dx, "y": y0 + dy, "z": max(ARX_X5_TABLE_Z_W + 0.010, z_contact + dz)} if arm == "left" else None,
-                right={"x": x0 + dx, "y": y0 + dy, "z": max(ARX_X5_TABLE_Z_W + 0.010, z_contact + dz)} if arm == "right" else None,
+                left={"x": x0 + dx, "y": y0 + dy, "z": max(self.geom.table_z_w + self.cfg.top_rim_inset_m, z_contact + dz)} if arm == "left" else None,
+                right={"x": x0 + dx, "y": y0 + dy, "z": max(self.geom.table_z_w + self.cfg.top_rim_inset_m, z_contact + dz)} if arm == "right" else None,
                 mode="cartesian",
                 speed="slow",
             ),
