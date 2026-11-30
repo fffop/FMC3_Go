@@ -26,10 +26,15 @@ from core.pose_math import (
     grasp_pose_to_flange_pose7,
     validate_grasp_pose,
 )
+from core.triangulation import triangulate_rays_world
 from core.vision_tools import (
     CameraCalibration,
     VisionToolkit,
+    annotate_grid_rgb,
     build_arx_x5_calibrations,
+    norm_yx_to_pixel_uv,
+    parse_norm_point_json,
+    pixel_to_world_ray,
 )
 from core.visual_servo import EyeInHandVisualServo
 
@@ -212,7 +217,14 @@ class ManipulationSkills:
             }, cur_obs
 
         # 3. Close-range eye-in-hand wrist-camera visual servoing (< 3mm XY centering)
-        # Project wrist rays onto the visible upper-mid body plane 0.5*(z_grasp + z_top)
+        # Project wrist rays onto the visible upper-mid body plane 0.5*(z_grasp + z_top),
+        # and fuse with head-camera ray for calibrated two-view 3D triangulation.
+        head_ray_w: tuple[np.ndarray, np.ndarray] | None = None
+        head_calib = calibs.get("cam_head")
+        if head_calib is not None and getattr(loc, "point_norm_yx", None) is not None:
+            u_h, v_h = norm_yx_to_pixel_uv(loc.point_norm_yx, head_calib.width, head_calib.height)
+            head_ray_w = pixel_to_world_ray(u_h, v_h, head_calib)
+
         servo_info: dict[str, Any] = {"skipped": True}
         if use_wrist_servo and not (is_done_fn is not None and is_done_fn()):
             s_res, cur_obs = self.servo.center_over_target(
@@ -223,6 +235,7 @@ class ManipulationSkills:
                 step_fn=step_fn,
                 is_done_fn=is_done_fn,
                 calibs_fn=get_calibs,
+                head_ray_w=head_ray_w,
             )
             total_steps += s_res.total_env_steps
             servo_info = s_res.as_dict()
@@ -513,4 +526,130 @@ class ManipulationSkills:
             "delta_xyz": [round(dx, 4), round(dy, 4), round(dz, 4)],
             "total_env_steps": rep.total_env_steps,
             "reason": rep.reason,
+        }, cur_obs
+
+    def active_measure(
+        self,
+        arm: str,
+        target_query: str,
+        obs: Mapping[str, Any],
+        step_fn: Callable[[dict[str, Any]], Mapping[str, Any]],
+        is_done_fn: Callable[[], bool] | None = None,
+        calibs_fn: Callable[[Mapping[str, Any]], Mapping[str, CameraCalibration]] | None = None,
+        approx_xyz: list[float] | None = None,
+    ) -> tuple[dict[str, Any], Mapping[str, Any]]:
+        """Active multi-view RGB ray triangulation (head + close-range FK wrist camera).
+
+        Moves `arm`'s wrist camera to a clear vantage point above `target_query`, extracts
+        calibrated rays from `cam_head` and `cam_{arm}_wrist` (with optional SAM2 centroid
+        refinement), and solves closed-form N-view least-squares 3D intersection.
+        """
+        if arm not in ("left", "right"):
+            return {"ok": False, "status": "invalid_arm", "reason": f"Invalid arm: {arm!r}"}, obs
+
+        get_calibs = calibs_fn or (lambda o: build_arx_x5_calibrations(o))  # type: ignore[arg-type]
+        cur_obs = obs
+        calibs = get_calibs(cur_obs)
+        total_steps = 0
+        rays: list[tuple[np.ndarray, np.ndarray]] = []
+
+        # 1. Head-camera ray & coarse vantage point
+        loc = self._locate_coarse(target_query, cur_obs, calibs)
+        head_calib = calibs.get("cam_head")
+        if loc.ok and getattr(loc, "point_norm_yx", None) is not None and head_calib is not None:
+            u_h, v_h = norm_yx_to_pixel_uv(loc.point_norm_yx, head_calib.width, head_calib.height)
+            rays.append(pixel_to_world_ray(u_h, v_h, head_calib))
+
+        if approx_xyz is not None and len(approx_xyz) == 3:
+            x0, y0, z0 = (float(approx_xyz[0]), float(approx_xyz[1]), float(approx_xyz[2]))
+        elif loc.ok and loc.xyz_world is not None:
+            x0, y0, z0 = loc.xyz_world
+        else:
+            return {
+                "ok": False,
+                "status": "locate_failed",
+                "arm": arm,
+                "target": target_query,
+                "reason": loc.note or "Failed to obtain coarse vantage point",
+            }, cur_obs
+
+        z_top = float(loc.z_top_w) if (loc.ok and loc.z_top_w is not None) else z0
+        z_vantage, _ = self._find_reachable_clearance_pose(
+            arm,
+            x0,
+            y0,
+            z_top + self.cfg.hover_clearance_m,
+            z_top + self.cfg.min_hover_clearance_m,
+            0.0,
+            cur_obs,
+        )
+
+        # 2. Move wrist camera to vantage point
+        kp_v = KeyposeStep(
+            left={"x": x0, "y": y0, "z": z_vantage, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": 0.0} if arm == "left" else None,
+            right={"x": x0, "y": y0, "z": z_vantage, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": 0.0} if arm == "right" else None,
+            mode="joint",
+            speed="normal",
+        )
+        rep, cur_obs = self._run_kps([kp_v], cur_obs, step_fn, is_done_fn)
+        total_steps += rep.total_env_steps
+        if rep.status != "reached":
+            return {
+                "ok": False,
+                "status": rep.status,
+                "arm": arm,
+                "target": target_query,
+                "total_env_steps": total_steps,
+                "reason": rep.reason,
+            }, cur_obs
+
+        # 3. Close-range wrist observation -> 2nd calibrated ray
+        cam_name = f"cam_{arm}_wrist"
+        calibs_w = get_calibs(cur_obs)
+        wrist_img = cur_obs.get("vision", {}).get(cam_name, {}).get("color")
+        wrist_calib = calibs_w.get(cam_name)
+        if wrist_img is not None and wrist_calib is not None and self.vision.vlm_point_fn is not None:
+            H, W = wrist_img.shape[:2]
+            vis = annotate_grid_rgb(wrist_img)
+            prompt = (
+                f"In this close-up wrist camera view, locate the center of '{target_query}'. "
+                'Return ONLY compact JSON: {"point": [y, x]} with integers in [0, 1000]. '
+                'If the target is not visible, return {"point": [-1, -1]}.'
+            )
+            pt = parse_norm_point_json(self.vision.vlm_point_fn(vis, prompt))
+            if pt is not None:
+                u_p, v_p = norm_yx_to_pixel_uv(pt, W, H)
+                uv_w = (u_p, v_p)
+                if self.vision.segment_fn is not None:
+                    mask = self.vision.segment_fn(wrist_img, u_p, v_p)
+                    if mask is not None and mask.shape == (H, W) and int(np.count_nonzero(mask)) >= 20:
+                        ys, xs = np.nonzero(mask)
+                        uv_w = (float(np.median(xs)), float(np.median(ys)))
+                rays.append(pixel_to_world_ray(uv_w[0], uv_w[1], wrist_calib))
+
+        tri = triangulate_rays_world(rays, min_parallax_deg=5.0, max_residual_m=0.03)
+        if tri.ok and tri.xyz_world is not None:
+            return {
+                "ok": True,
+                "status": "triangulated",
+                "arm": arm,
+                "target": target_query,
+                "xyz_world": [round(float(v), 4) for v in tri.xyz_world],
+                "rms_residual_m": round(float(tri.rms_residual_m), 5),
+                "max_parallax_deg": round(float(tri.max_parallax_deg), 2),
+                "num_views": tri.num_views,
+                "coarse_xyz_world": [round(float(v), 4) for v in (x0, y0, z0)],
+                "total_env_steps": total_steps,
+                "reason": "ok",
+            }, cur_obs
+
+        return {
+            "ok": bool(loc.ok),
+            "status": "coarse_fallback",
+            "arm": arm,
+            "target": target_query,
+            "xyz_world": [round(float(v), 4) for v in (x0, y0, z0)],
+            "triangulation_note": tri.note,
+            "total_env_steps": total_steps,
+            "reason": f"triangulation fallback ({tri.note})",
         }, cur_obs

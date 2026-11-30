@@ -34,6 +34,7 @@ from core.pose_math import (
     flange_pose7_to_grasp_pose,
     world_xyz_to_robot_xyz,
 )
+from core.python_sandbox import PythonCellSandbox
 from core.skill_primitives import ManipulationSkills
 from core.vision_tools import (
     ARX_X5_TABLE_Z_W,
@@ -62,16 +63,19 @@ FROZEN_SYSTEM_PROMPT = """You are a general-purpose bimanual robot manipulation 
 
 ## General Manipulation Principles
 1. Inspect the cameras first; if an official demonstration video is available for the current episode, you may call `inspect_demo_test_time` once to understand the visual stages.
-2. **Pre-localize static destinations before occluding the head camera**: On Turn 1 (when both arms are parked clear of the workspace), call `locate_3d` in parallel on static placement destinations so you can pass `target_xyz` directly to `place_object` even if an arm later blocks `cam_head`.
-3. **Prefer the closed-loop physical skills** for standard manipulation:
-   - `pick_object(arm, target_query)`: automatically performs coarse 3D localization, eye-in-hand wrist-camera visual servoing (< 3mm centering), slow vertical descent, grasp, and lift verification.
-   - `place_object(arm, target_query, target_xyz=None)`: automatically performs orientation-preserving level transit (never tilts or flips held objects), gentle descent, release, and vertical retract. Pass pre-located `target_xyz` whenever available to avoid arm self-occlusion.
-   - `push_or_slide(arm, target_query, delta_xyz)`: linear contact pushing, sliding, or pressing.
+2. **Pre-localize static destinations before occluding the head camera**: On Turn 1 (when both arms are parked clear of the workspace), locate static destinations so you can pass `target_xyz` directly to `place_object` even if an arm later blocks `cam_head`.
+3. **Prefer `run_python` (Python Cell) for multi-step closed-loop routines and geometric math**:
+   - Inside `run_python(code)`, you have a persistent per-episode Python environment with `np`, `math`, `memory` (dict), and `robot`:
+     - **State**: `robot.state()`, `robot.tcp_pose(arm)`, `robot.gripper_width(arm)`, `robot.is_holding(arm)`, `robot.workspace_bounds()`, `robot.is_done()`
+     - **Perception & Triangulation**: `robot.locate(query)`, `robot.active_measure(arm, target_query, approx_xyz=None)` (calibrated head+wrist ray triangulation for millimeter 3D accuracy), `robot.pixel_ray(view, u, v)`, `robot.triangulate(rays)`, `robot.snapshot(view="all")`
+     - **Closed-loop Skills**: `robot.pick(arm, target_query, yaw_deg=None, grasp_z_offset_m=0.0, use_wrist_servo=True)`, `robot.place(arm, target_query, target_xyz=None, z_offset_m=0.01, yaw_deg=None, release=True, use_wrist_servo=False)`, `robot.push(arm, target_query, delta_xyz)`
+     - **Atomic Motion**: `robot.move_to(arm, x=..., y=..., z=..., pitch_deg=..., roll_deg=..., yaw_deg=..., gripper=..., mode="joint"|"cartesian", speed="normal"|"slow")`, `robot.set_gripper(arm, width)`, `robot.look_at(arm, x, y, z=None)`, `robot.move_keyposes(keyposes)`
+   - Batch coherent multi-step stages (e.g., locate -> pick -> verify `res["ok"]` -> retry once with adjusted offset if missed -> place -> store state in `memory`) in a single Python cell and `print(...)` concise status.
+4. You may also invoke `pick_object`, `place_object`, `push_or_slide`, `active_measure`, `locate_3d`, `crop_zoom`, `execute_keyposes`, or `episode_memory` directly as standalone tools.
    - Choose the arm closer to the target object (left arm for objects on the left side, right arm for objects on the right side).
-4. Use `execute_keyposes` as the general low-level 6-DoF tool for non-standard motions (e.g., returning arms to initial pose, pouring, rotating, bimanual handover, or custom offsets).
-5. Use `locate_3d` and `crop_zoom` whenever you need explicit 3D coordinates or close visual inspection.
-6. After each skill or `execute_keyposes` call, inspect `status`, `gripper_contact`, and the updated camera views to verify progress; if a grasp misses or stalls, recover cleanly within this episode.
-7. Use `episode_memory` to track completed stages or observed sequences within the current episode.
+   - Use `active_measure` whenever single-view depth looks uncertain (thin, tall, shiny, or elevated targets) to triangulate exact 3D coordinates from calibrated head + wrist rays.
+5. After each motion turn, inspect `status`, `gripper_contact`, and the updated camera views to verify progress; if a grasp misses or stalls, recover cleanly within this episode.
+6. Use `episode_memory` or the Python `memory` dict to track completed stages or observed sequences within the current episode.
 """
 
 
@@ -234,6 +238,49 @@ def build_tool_schemas(enable_demo_tool: bool = True) -> list[dict[str, Any]]:
                         },
                     },
                     "required": ["keyposes"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_python",
+                "description": (
+                    "Execute a sandboxed Python cell with persistent per-episode variables (`np`, `math`, `memory`, `robot`). "
+                    "Use this to batch multi-step perception, geometric math, closed-loop skills (`robot.pick`, `robot.place`, "
+                    "`robot.push`, `robot.active_measure`), atomic motion (`robot.move_to`, `robot.look_at`), and conditional retries."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "string", "description": "Python code to execute in the robot cell sandbox"},
+                    },
+                    "required": ["code"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "active_measure",
+                "description": (
+                    "Active calibrated multi-view RGB ray triangulation: moves the arm's wrist camera above `target_query` "
+                    "and intersects calibrated cam_head + cam_wrist rays for exact 3D world coordinates without monocular depth bias."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "arm": {"type": "string", "enum": ["left", "right"]},
+                        "target_query": {"type": "string"},
+                        "approx_xyz": {
+                            "type": "array",
+                            "items": {"type": "number"},
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "description": "Optional coarse world [x, y, z] vantage hint",
+                        },
+                    },
+                    "required": ["arm", "target_query"],
                 },
             },
         },
@@ -413,6 +460,7 @@ class KeyposeAgentLoop:
         self.geom = geom
         self.servo = EyeInHandVisualServo(self.executor, self.vision, geom=self.geom)
         self.skills = ManipulationSkills(self.executor, self.vision, self.servo, geom=self.geom)
+        self.sandbox = PythonCellSandbox(geom=self.geom)
         self.tools = build_tool_schemas(enable_demo_tool=self.demo_reader.is_available)
         self._messages: list[dict[str, Any]] = []
         self._instruction: str = ""
@@ -426,6 +474,7 @@ class KeyposeAgentLoop:
         """Mandatory per-episode reset: wipes all ephemeral state, memory, and demo buffers."""
         self.executor.reset()
         self.skills.reset()
+        self.sandbox.reset()
         self.demo_reader.reset()
         self.memory.reset()
         self._messages = []
@@ -979,6 +1028,75 @@ class KeyposeAgentLoop:
                                 obs,
                                 f"Post-execution observation (status={rep.status}, completed={rep.completed_keyposes}/{rep.total_keyposes}). "
                                 "Inspect wrist & head views, grasp_events, and gripper width to verify outcome before proceeding:",
+                                calibs=calibs_cur,
+                            )
+                        )
+
+                    elif fn_name == "run_python":
+                        code_str = str(args.get("code", ""))
+                        cell_res = self.sandbox.execute_cell(
+                            code=code_str,
+                            executor=self.executor,
+                            vision=self.vision,
+                            skills=self.skills,
+                            memory=self.memory,
+                            obs=obs,
+                            step_fn=step_fn,
+                            is_done_fn=is_done_fn,
+                            calibs_fn=_live_calibs,
+                        )
+                        obs = cell_res.final_obs
+                        calibs_cur = _live_calibs(obs)
+                        total_env_steps += cell_res.total_env_steps
+                        if cell_res.had_motion:
+                            has_motion = True
+                        if cell_res.located_targets:
+                            has_locate = True
+                            located_this_turn.extend(cell_res.located_targets)
+                        result_obj = cell_res.as_dict()
+                        summary_parts.append(
+                            f"run_python(ok={cell_res.ok}, motion={cell_res.had_motion}, steps={cell_res.total_env_steps})"
+                        )
+                        for snap_lbl, snap_img in cell_res.snapshots:
+                            extra_images_for_next_user.extend([
+                                {"type": "text", "text": f"[snapshot {snap_lbl}]"},
+                                {"type": "image_url", "image_url": {"url": encode_rgb_jpeg_data_url(snap_img)}},
+                            ])
+                        if cell_res.had_motion:
+                            extra_images_for_next_user.extend(
+                                self._build_obs_content(
+                                    obs,
+                                    f"Post-Python-cell observation (ok={cell_res.ok}, steps={cell_res.total_env_steps}). "
+                                    "Inspect views and stdout to verify outcome before proceeding:",
+                                    calibs=calibs_cur,
+                                )
+                            )
+
+                    elif fn_name == "active_measure":
+                        has_motion = True
+                        has_locate = True
+                        arm = str(args.get("arm", "left"))
+                        target_q = str(args.get("target_query", ""))
+                        raw_ax = args.get("approx_xyz")
+                        ax_arg = [float(v) for v in raw_ax] if isinstance(raw_ax, list) and len(raw_ax) == 3 else None
+                        result_obj, obs = self.skills.active_measure(
+                            arm=arm,
+                            target_query=target_q,
+                            obs=obs,
+                            step_fn=step_fn,
+                            is_done_fn=is_done_fn,
+                            calibs_fn=_live_calibs,
+                            approx_xyz=ax_arg,
+                        )
+                        calibs_cur = _live_calibs(obs)
+                        total_env_steps += int(result_obj.get("total_env_steps", 0))
+                        summary_parts.append(
+                            f"active_measure({arm}, {target_q[:20]} -> {result_obj.get('status')})"
+                        )
+                        extra_images_for_next_user.extend(
+                            self._build_obs_content(
+                                obs,
+                                f"Post-active_measure observation (arm={arm}, target={target_q!r}, status={result_obj.get('status')}):",
                                 calibs=calibs_cur,
                             )
                         )

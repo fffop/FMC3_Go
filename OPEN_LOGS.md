@@ -217,3 +217,14 @@
 - Upgraded `core/grasp_synthesizer.py` to anchor tabletop-resting object bases to `table_z_w` (preventing oblique-view rim bias).
 - Wired into `core/agent_loop.py`, `deploy.yml`, and `setup_eval_policy_server.sh` (`frozen_v3_0_0`).
 - Added `tests/test_visual_servo_and_skills.py`. All 11 test suites + `tests/test_compliance.py` (0 violations) passed.
+
+### 2026-11-30 — v4.0.0 (`frozen_v4_0_0`): RUA Paradigm Upgrade — Calibrated Multi-View Ray Triangulation & Sandboxed Python Cell Runtime
+- **Created**:
+  - `core/triangulation.py`: Closed-form N-view least-squares 3D ray intersection (`triangulate_rays_world`, `triangulate_pixels_world`) with cheirality, pairwise parallax angle, and RMS ray-skew residual checks (zero monocular depth bias).
+  - `core/python_sandbox.py`: AST-validated, restricted-builtins persistent per-episode Python Cell runtime (`PythonCellSandbox`, `RobotCellProxy`), exposing orthogonal `state`, `perception/triangulation`, `atomic motion`, and `closed-loop skill` primitives via `robot`, synced with ephemeral `EpisodeMemory` and wiped completely on `reset()`.
+  - `tests/test_triangulation_and_sandbox.py`: Offline unit tests for exact/noisy calibrated triangulation, degenerate ray rejection, sandbox security isolation, cell variable persistence, and reset hygiene.
+- **Updated**:
+  - `core/visual_servo.py`: `EyeInHandVisualServo.center_over_target` now accepts optional `head_ray_w`, collects wrist rays across servo iterations, and triangulates calibrated multi-view 3D `(x, y, z)` to refine the target plane height online.
+  - `core/skill_primitives.py`: Wired `head_ray_w` into `pick_object` wrist servoing and added `active_measure` (active head+wrist calibrated ray triangulation).
+  - `core/agent_loop.py`: Exposed `run_python` and `active_measure` in `build_tool_schemas()`, updated `FROZEN_SYSTEM_PROMPT` (100% task-agnostic), and wired `PythonCellSandbox` into `KeyposeAgentLoop` with full per-episode `reset()` hygiene.
+- **Verification**: All 12 offline unit test suites + `tests/test_compliance.py` (`0 violations` across 55 task names) passed.

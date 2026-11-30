@@ -19,6 +19,7 @@ import numpy as np
 
 from core.motion_executor import KeyposeMotionExecutor, KeyposeStep
 from core.pose_math import DEFAULT_GEOMETRY, EmbodimentGeometry, flange_pose7_to_grasp_pose
+from core.triangulation import triangulate_rays_world
 from core.vision_tools import (
     ARX_X5_TABLE_Z_W,
     CameraCalibration,
@@ -27,6 +28,7 @@ from core.vision_tools import (
     build_arx_x5_calibrations,
     norm_yx_to_pixel_uv,
     parse_norm_point_json,
+    pixel_to_world_ray,
     project_world_to_pixel,
     ray_plane_intersect_world,
 )
@@ -43,9 +45,11 @@ class ServoResult:
     final_err_m: float
     centered_xy_w: tuple[float, float]
     note: str = "ok"
+    triangulated_xyz_w: tuple[float, float, float] | None = None
+    triangulated_residual_m: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "ok": self.ok,
             "converged": self.converged,
             "iterations": self.iterations,
@@ -54,6 +58,11 @@ class ServoResult:
             "centered_xy_w": [round(float(v), 4) for v in self.centered_xy_w],
             "note": self.note,
         }
+        if self.triangulated_xyz_w is not None:
+            out["triangulated_xyz_w"] = [round(float(v), 4) for v in self.triangulated_xyz_w]
+        if self.triangulated_residual_m is not None:
+            out["triangulated_residual_m"] = round(float(self.triangulated_residual_m), 5)
+        return out
 
 
 class EyeInHandVisualServo:
@@ -86,8 +95,13 @@ class EyeInHandVisualServo:
         step_fn: Callable[[dict[str, Any]], Mapping[str, Any]],
         is_done_fn: Callable[[], bool] | None = None,
         calibs_fn: Callable[[Mapping[str, Any]], Mapping[str, CameraCalibration]] | None = None,
+        head_ray_w: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> tuple[ServoResult, Mapping[str, Any]]:
-        """Servos `arm` horizontally in Cartesian space until TCP is centered above `target_query`."""
+        """Servos `arm` horizontally in Cartesian space until TCP is centered above `target_query`.
+
+        When `head_ray_w` is provided (or across displaced wrist viewpoints), automatically runs
+        calibrated multi-view ray triangulation to refine 3D `(x, y, z)` without monocular depth bias.
+        """
         cam_name = f"cam_{arm}_wrist"
         cur_obs = obs
         get_calibs = calibs_fn or (lambda o: build_arx_x5_calibrations(o))  # type: ignore[arg-type]
@@ -101,6 +115,12 @@ class EyeInHandVisualServo:
         total_steps = 0
         last_err = float("inf")
         prev_obj_w: np.ndarray | None = None
+        collected_rays: list[tuple[np.ndarray, np.ndarray]] = []
+        if head_ray_w is not None:
+            collected_rays.append(head_ray_w)
+        tri_xyz: tuple[float, float, float] | None = None
+        tri_res_m: float | None = None
+        z_plane_eff = max(self.geom.table_z_w, float(z_plane_w))
 
         for it in range(self.max_iters):
             if is_done_fn is not None and is_done_fn():
@@ -160,8 +180,22 @@ class EyeInHandVisualServo:
                 else:
                     break
 
+            # Collect calibrated wrist ray for multi-view 3D triangulation (head + wrist / multi-wrist)
+            wrist_ray = pixel_to_world_ray(uv_target[0], uv_target[1], wrist_calib)
+            collected_rays.append(wrist_ray)
+            if len(collected_rays) >= 2:
+                tri = triangulate_rays_world(collected_rays, min_parallax_deg=5.0, max_residual_m=0.025)
+                if (
+                    tri.ok
+                    and tri.xyz_world is not None
+                    and self.geom.table_z_w <= tri.xyz_world[2] <= self.geom.max_world_z_m
+                ):
+                    tri_xyz = tri.xyz_world
+                    tri_res_m = tri.rms_residual_m
+                    z_plane_eff = float(tri_xyz[2])
+
             p_obj = ray_plane_intersect_world(
-                uv_target[0], uv_target[1], wrist_calib, plane_z_w=max(ARX_X5_TABLE_Z_W, float(z_plane_w))
+                uv_target[0], uv_target[1], wrist_calib, plane_z_w=z_plane_eff
             )
             if p_obj is None:
                 break
@@ -176,13 +210,20 @@ class EyeInHandVisualServo:
             # Reject implausible outlier jumps (e.g., VLM clicked background or wrong object)
             if err > self.max_total_shift_m:
                 return (
-                    ServoResult(False, False, it, total_steps, err, (cur_x, cur_y), f"rejected outlier shift {err*1000:.0f}mm"),
+                    ServoResult(
+                        False, False, it, total_steps, err, (cur_x, cur_y),
+                        f"rejected outlier shift {err*1000:.0f}mm",
+                        triangulated_xyz_w=tri_xyz, triangulated_residual_m=tri_res_m,
+                    ),
                     cur_obs,
                 )
 
             if err <= self.tol_m:
                 return (
-                    ServoResult(True, True, it + 1, total_steps, err, (cur_x, cur_y), "converged"),
+                    ServoResult(
+                        True, True, it + 1, total_steps, err, (cur_x, cur_y), "converged",
+                        triangulated_xyz_w=tri_xyz, triangulated_residual_m=tri_res_m,
+                    ),
                     cur_obs,
                 )
 
@@ -212,12 +253,19 @@ class EyeInHandVisualServo:
             if rep.status != "reached":
                 cur_x, cur_y, _ = _tcp_xy(cur_obs)
                 return (
-                    ServoResult(True, False, it + 1, total_steps, err, (cur_x, cur_y), f"servo micro-step {rep.status}"),
+                    ServoResult(
+                        True, False, it + 1, total_steps, err, (cur_x, cur_y),
+                        f"servo micro-step {rep.status}",
+                        triangulated_xyz_w=tri_xyz, triangulated_residual_m=tri_res_m,
+                    ),
                     cur_obs,
                 )
 
         cur_x, cur_y, _ = _tcp_xy(cur_obs)
         return (
-            ServoResult(True, last_err <= self.tol_m * 1.5, self.max_iters, total_steps, last_err, (cur_x, cur_y), "completed"),
+            ServoResult(
+                True, last_err <= self.tol_m * 1.5, self.max_iters, total_steps, last_err, (cur_x, cur_y), "completed",
+                triangulated_xyz_w=tri_xyz, triangulated_residual_m=tri_res_m,
+            ),
             cur_obs,
         )
