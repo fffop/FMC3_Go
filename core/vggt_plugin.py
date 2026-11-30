@@ -19,7 +19,7 @@ from typing import Any, Mapping
 import cv2
 import numpy as np
 
-from core.vision_tools import CameraCalibration
+from core.vision_tools import ARX_X5_TABLE_Z_W, CameraCalibration
 
 DEFAULT_VGGT_MODEL_ID = "facebook/VGGT-1B"
 DEFAULT_VGGT_REVISION = "860abec7937da0a4c03c41d3c269c366e82abdf9"
@@ -47,19 +47,18 @@ def compute_sim3_from_camera_poses(
 ) -> tuple[float, np.ndarray, np.ndarray, float]:
     """Computes closed-form Sim(3) (s, R, t) mapping VGGT-world -> RoboDojo metric world.
 
-    Args:
-        vggt_extri_wc: (S, 3, 4) OpenCV world-to-camera extrinsics predicted by VGGT.
-        calibs: length-S list of known robot-FK CameraCalibrations.
-
-    Returns:
-        (scale, R_3x3, t_3, mean_center_err_m)
+    Anchors rotation `R` and translation `t` strictly to view 0 (`cam_head`, whose rigid
+    extrinsics are known to sub-millimeter precision) so `cam_head` 3D points always
+    reproject with 0.0-pixel ray error and are never tilted by noisy wrist-camera poses.
+    Metric scale `s` is computed from pairwise rigid multi-view camera baselines.
     """
     n = len(calibs)
     assert vggt_extri_wc.shape[0] == n and n >= 2, f"Need >=2 calibrated views, got {n}"
 
     c_vggt = np.zeros((n, 3), dtype=np.float64)
     c_world = np.zeros((n, 3), dtype=np.float64)
-    R_accum = np.zeros((3, 3), dtype=np.float64)
+    R_c2w_vggt_0 = np.eye(3, dtype=np.float64)
+    R_c2w_world_cv_0 = np.eye(3, dtype=np.float64)
 
     for i in range(n):
         R_wc = np.asarray(vggt_extri_wc[i, :3, :3], dtype=np.float64)
@@ -69,11 +68,13 @@ def compute_sim3_from_camera_poses(
 
         T_w = np.asarray(calibs[i].T_cam_to_world, dtype=np.float64).reshape(4, 4)
         c_world[i] = T_w[:3, 3]
-        R_c2w_world_cv = T_w[:3, :3] @ _USD_TO_CV_R if calibs[i].convention == "usd" else T_w[:3, :3]
-        R_accum += R_c2w_world_cv @ R_c2w_vggt.T
+        if i == 0:
+            R_c2w_vggt_0 = R_c2w_vggt
+            R_c2w_world_cv_0 = T_w[:3, :3] @ _USD_TO_CV_R if calibs[0].convention == "usd" else T_w[:3, :3]
 
-    # Project average rotation onto SO(3) via SVD
-    U, _, Vt = np.linalg.svd(R_accum)
+    # Anchor rotation strictly to reference view 0 (cam_head) and project onto SO(3)
+    R_raw = R_c2w_world_cv_0 @ R_c2w_vggt_0.T
+    U, _, Vt = np.linalg.svd(R_raw)
     det_sign = 1.0 if float(np.linalg.det(U @ Vt)) >= 0.0 else -1.0
     R = U @ np.diag([1.0, 1.0, det_sign]) @ Vt
 
@@ -91,8 +92,8 @@ def compute_sim3_from_camera_poses(
         raise ValueError("Degenerate VGGT camera centers (zero baseline)")
     scale = float(num / den)
 
-    # Optimal translation anchoring aligned camera centers to FK camera centers
-    t = np.mean(c_world - scale * (c_vggt @ R.T), axis=0)
+    # Anchor translation strictly to reference view 0 (cam_head)
+    t = c_world[0] - scale * (R @ c_vggt[0])
     aligned_c = scale * (c_vggt @ R.T) + t
     err_m = float(np.mean(np.linalg.norm(aligned_c - c_world, axis=1)))
     return scale, R, t, err_m
@@ -221,13 +222,35 @@ class VGGTMultiViewReconstructor:
 
         calib_list = [calibs[c] for c in cam_names]
         scale, R, t, err_m = compute_sim3_from_camera_poses(extri_np, calib_list)
-        if not np.isfinite(scale) or scale <= 0.02 or scale >= 50.0 or err_m > 0.25:
+        if not np.isfinite(scale) or scale <= 0.02 or scale >= 50.0:
             return None
+
+        # Refine metric scale using cam_head's exact known height above the rigid tabletop
+        # (z_table = 0.765m), keeping view-0 ray alignment strictly 0-pixel exact.
+        R_wc_0 = np.asarray(extri_np[0, :3, :3], dtype=np.float64)
+        c_vggt_0 = -(R_wc_0.T @ np.asarray(extri_np[0, :3, 3], dtype=np.float64))
+        c_world_0 = np.asarray(calib_list[0].T_cam_to_world[:3, 3], dtype=np.float64)
+        q_head = ((wp_np[0].reshape(-1, 3).astype(np.float64) - c_vggt_0) @ R.T).reshape(h_p, w_p, 3)
+        # Central-lower tabletop band in cam_head (rows 25%..85%, cols 15%..85%)
+        r0, r1 = int(0.25 * h_p), int(0.85 * h_p)
+        c0, c1 = int(0.15 * w_p), int(0.85 * w_p)
+        qz_roi = q_head[r0:r1, c0:c1, 2]
+        cf_roi = conf_np[0, r0:r1, c0:c1]
+        valid_tbl = np.isfinite(qz_roi) & (qz_roi < -0.10) & (cf_roi >= float(np.percentile(cf_roi, 30)))
+        if int(np.count_nonzero(valid_tbl)) >= 50:
+            # Tabletop pixels are the farthest down (most negative qz -> smallest positive s_pix)
+            s_pix = (ARX_X5_TABLE_Z_W - float(c_world_0[2])) / qz_roi[valid_tbl]
+            s_pix = s_pix[np.isfinite(s_pix) & (s_pix > 0.05) & (s_pix < 20.0)]
+            if s_pix.size >= 50:
+                scale = float(np.percentile(s_pix, 20))
+                t = c_world_0 - scale * (R @ c_vggt_0)
 
         point_maps_w: dict[str, np.ndarray] = {}
         conf_maps: dict[str, np.ndarray] = {}
         cloud_chunks: list[np.ndarray] = []
 
+        # Only fuse wrist-camera clouds when multi-view camera pose alignment is tight (< 30mm)
+        fuse_aux_views = err_m < 0.030
         for idx, c in enumerate(cam_names):
             pts_flat = wp_np[idx].reshape(-1, 3).astype(np.float64)
             pts_w = (scale * (pts_flat @ R.T) + t).reshape(h_p, w_p, 3).astype(np.float32)
@@ -240,6 +263,9 @@ class VGGTMultiViewReconstructor:
                 conf_full = conf_np[idx].astype(np.float32)
             point_maps_w[c] = pts_w_full
             conf_maps[c] = conf_full
+
+            if idx > 0 and not fuse_aux_views:
+                continue
 
             # Subsample high-confidence workspace points into fused scene cloud
             c_thresh = float(np.percentile(conf_full, 35))
