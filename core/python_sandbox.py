@@ -30,7 +30,7 @@ from typing import Any, Callable, Mapping
 import numpy as np
 
 from core.memory_tool import EpisodeMemory
-from core.motion_executor import KeyposeMotionExecutor, KeyposeStep
+from core.motion_executor import KeyposeMotionExecutor, KeyposeStep, _make_joint_action, _resample_joint_path
 from core.pose_math import (
     ARMS,
     DEFAULT_GEOMETRY,
@@ -194,6 +194,7 @@ class RobotCellProxy:
         is_done_fn: Callable[[], bool],
         calibs_fn: Callable[[Mapping[str, Any]], Mapping[str, CameraCalibration]],
         real_stdout: Any = None,
+        home_joints: Mapping[str, np.ndarray] | None = None,
     ) -> None:
         self._executor = executor
         self._vision = vision
@@ -205,6 +206,7 @@ class RobotCellProxy:
         self._is_done_fn = is_done_fn
         self._calibs_fn = calibs_fn
         self._real_stdout = real_stdout
+        self._home_joints = dict(home_joints or {})
         self._total_env_steps = 0
         self._had_motion = False
         self._motion_calls = 0
@@ -427,6 +429,71 @@ class RobotCellProxy:
     def set_gripper(self, arm: str, width: float, dwell_steps: int = 8) -> dict[str, Any]:
         return self.move_to(arm=arm, gripper=float(width), mode="cartesian", speed="slow", dwell_steps=dwell_steps)
 
+    def return_home(self, arm: str = "both", open_grippers: bool = True) -> dict[str, Any]:
+        """Smoothly returns the specified arm(s) in joint space to the exact episode-start pose."""
+        if arm not in ("left", "right", "both"):
+            raise ValueError(f"Invalid arm: {arm!r}")
+        self._guard_motion_budget()
+        self._had_motion = True
+        targets = ("left", "right") if arm == "both" else (arm,)
+        st = self._obs.get("state", {})
+        cur_q = {
+            a: np.asarray(st[f"{a}_arm_joint_state"], dtype=np.float64).reshape(-1)
+            for a in ARMS
+            if f"{a}_arm_joint_state" in st
+        }
+        goal_q = {
+            a: (self._home_joints[a].copy() if (a in targets and a in self._home_joints) else cur_q[a].copy())
+            for a in cur_q
+        }
+        if "left" not in cur_q or "right" not in cur_q:
+            return {"ok": False, "status": "missing_joint_state", "total_env_steps": 0}
+
+        max_step = float(self._executor.cfg.max_joint_step_normal_rad)
+        trajs = {
+            a: _resample_joint_path(np.vstack([cur_q[a], goal_q[a]]), max_step_rad=max_step, max_steps=120)
+            for a in ARMS
+        }
+        n_sync = max(len(trajs["left"]), len(trajs["right"]))
+        for a in ARMS:
+            if len(trajs[a]) < n_sync:
+                pad = np.repeat(trajs[a][-1:], n_sync - len(trajs[a]), axis=0)
+                trajs[a] = np.vstack([trajs[a], pad])
+
+        lg_start = self.gripper_width("left")
+        rg_start = self.gripper_width("right")
+        lg_goal = 1.0 if (open_grippers and "left" in targets) else lg_start
+        rg_goal = 1.0 if (open_grippers and "right" in targets) else rg_start
+
+        steps_taken = 0
+        for i in range(n_sync):
+            if self._is_done_fn():
+                break
+            frac = min(1.0, float(i + 1) / max(1.0, min(5.0, float(n_sync))))
+            act = _make_joint_action(
+                trajs["left"][i],
+                trajs["right"][i],
+                (1.0 - frac) * lg_start + frac * lg_goal,
+                (1.0 - frac) * rg_start + frac * rg_goal,
+            )
+            self._tracked_step(act)
+            steps_taken += 1
+
+        for _ in range(4):
+            if self._is_done_fn():
+                break
+            act = _make_joint_action(goal_q["left"], goal_q["right"], lg_goal, rg_goal)
+            self._tracked_step(act)
+            steps_taken += 1
+
+        self._total_env_steps += steps_taken
+        return {
+            "ok": True,
+            "status": "returned_home",
+            "arm": arm,
+            "total_env_steps": steps_taken,
+        }
+
     def look_at(self, arm: str, x: float, y: float, z: float | None = None, height: float = 0.14) -> dict[str, Any]:
         base_z = self._geom.table_z_w if z is None else float(z)
         z_vantage, _ = self._skills._find_reachable_clearance_pose(
@@ -566,6 +633,7 @@ class PythonCellSandbox:
     def __init__(self, geom: EmbodimentGeometry = DEFAULT_GEOMETRY) -> None:
         self.geom = geom
         self._ns: dict[str, Any] = {}
+        self._home_joints: dict[str, np.ndarray] = {}
         self.reset()
 
     def reset(self) -> None:
@@ -575,6 +643,16 @@ class PythonCellSandbox:
             "math": math,
             "json": json,
             "memory": {},
+        }
+        self._home_joints = {}
+
+    def set_initial_obs(self, obs: Mapping[str, Any]) -> None:
+        """Records exact episode-start joint angles for `robot.return_home()` (cleared on `reset()`)."""
+        st = obs.get("state") or {}
+        self._home_joints = {
+            a: np.asarray(st[f"{a}_arm_joint_state"], dtype=np.float64).reshape(-1).copy()
+            for a in ARMS
+            if f"{a}_arm_joint_state" in st
         }
 
     def summarize_vars(self, max_vars: int = 24, max_val_chars: int = 160) -> dict[str, str]:
@@ -632,6 +710,7 @@ class PythonCellSandbox:
             is_done_fn=is_done_fn,
             calibs_fn=get_calibs,
             real_stdout=real_stdout,
+            home_joints=self._home_joints,
         )
         self._ns["robot"] = proxy
         # Keep sandbox `memory` dict synced with EpisodeMemory scratchpad

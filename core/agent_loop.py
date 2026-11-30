@@ -69,14 +69,14 @@ FROZEN_SYSTEM_PROMPT = """You are a general-purpose bimanual robot manipulation 
      - **State**: `robot.state()`, `robot.tcp_pose(arm)`, `robot.gripper_width(arm)`, `robot.is_holding(arm)`, `robot.workspace_bounds()`, `robot.is_done()`, `robot.finish(summary="")`
      - **Perception & Triangulation**: `robot.locate(query)`, `robot.align_2d(source_query, target_query)` (360-deg 2D rigid shape registration returning `dx_m, dy_m, dtheta_deg, current_iou, lever_arm_xy_w`), `robot.active_measure(arm, target_query, approx_xyz=None)` (calibrated head+wrist ray triangulation for millimeter 3D accuracy), `robot.pixel_ray(view, u, v)`, `robot.triangulate(rays)`, `robot.snapshot(view="all")`
      - **Closed-loop Skills**: `robot.pick(arm, target_query, approx_xyz=None, yaw_deg=None, grasp_z_offset_m=0.0, use_wrist_servo=True)`, `robot.place(arm, target_query, target_xyz=None, z_offset_m=0.01, yaw_deg=None, release=True, use_wrist_servo=False)`, `robot.push(arm, target_query, delta_xyz)`, `robot.rotate_in_plane(arm, target_query, dtheta_deg, lift_m=0.0)` (prefer `robot.place` over raw `move_to` when placing held objects so orientation & bottom clearance are preserved automatically)
-     - **Atomic Motion**: `robot.move_to(arm, x=..., y=..., z=..., pitch_deg=..., roll_deg=..., yaw_deg=..., gripper=..., mode="joint"|"cartesian", speed="normal"|"slow")`, `robot.set_gripper(arm, width)`, `robot.look_at(arm, x, y, z=None)`, `robot.move_keyposes(keyposes)`
+     - **Atomic Motion**: `robot.move_to(arm, x=..., y=..., z=..., pitch_deg=..., roll_deg=..., yaw_deg=..., gripper=..., mode="joint"|"cartesian", speed="normal"|"slow")`, `robot.set_gripper(arm, width)`, `robot.return_home(arm="both", open_grippers=True)`, `robot.look_at(arm, x, y, z=None)`, `robot.move_keyposes(keyposes)`
    - Batch coherent multi-step stages (e.g., locate -> pick -> verify `res["ok"]` -> retry once with adjusted offset if missed -> place -> store state in `memory`) in a single Python cell and `print(...)` concise status.
 4. You may also invoke `pick_object`, `place_object`, `push_or_slide`, `active_measure`, `locate_3d`, `crop_zoom`, `execute_keyposes`, or `episode_memory` directly as standalone tools.
    - Choose the arm closer to the target object (left arm for objects on the left side, right arm for objects on the right side).
    - Use `active_measure` whenever single-view depth looks uncertain (thin, tall, shiny, or elevated targets) to triangulate exact 3D coordinates from calibrated head + wrist rays.
 5. After each motion turn, inspect `status`, `gripper_contact`, and the updated camera views to verify progress; if a grasp misses or stalls, recover cleanly within this episode.
 6. Use `episode_memory` or the Python `memory` dict to track completed stages or observed sequences within the current episode.
-7. Once all task requirements (including any requested return-to-home pose) are visually verified complete, call `finish_episode` (or `robot.finish()` inside `run_python`) to cleanly end the episode.
+7. Once all task requirements are visually verified complete, call `robot.return_home()` (if returning to initial poses is required) and then `finish_episode` (or `robot.finish()` inside `run_python`) to cleanly end the episode.
 """
 
 
@@ -689,6 +689,7 @@ class KeyposeAgentLoop:
         """Runs a single isolated episode until `is_done_fn()` or `max_agent_turns`."""
         self.reset()
         obs = initial_obs
+        self.sandbox.set_initial_obs(obs)
         explicit_calibs = calibs
 
         def _live_calibs(cur_obs: Mapping[str, Any]) -> Mapping[str, CameraCalibration]:
