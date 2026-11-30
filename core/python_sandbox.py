@@ -355,6 +355,20 @@ class RobotCellProxy:
         self._total_env_steps += int(res.get("total_env_steps", 0))
         return res
 
+    def align_2d(
+        self,
+        source_query: str,
+        target_query: str,
+        plane_z_w: float | None = None,
+    ) -> dict[str, Any]:
+        pz = self._geom.table_z_w if plane_z_w is None else float(plane_z_w)
+        calibs = self._calibs_fn(self._obs)
+        head_img = self._obs.get("vision", {}).get("cam_head", {}).get("color")
+        head_calib = calibs.get("cam_head")
+        if head_img is None or head_calib is None:
+            return {"ok": False, "note": "cam_head unavailable"}
+        return self._vision.align_2d(head_img, head_calib, source_query, target_query, plane_z_w=pz)
+
     def snapshot(self, view: str = "cam_head", label: str = "") -> dict[str, Any]:
         vision = self._obs.get("vision", {})
         targets = ("cam_head", "cam_left_wrist", "cam_right_wrist") if view == "all" else (view,)

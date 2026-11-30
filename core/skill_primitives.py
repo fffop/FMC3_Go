@@ -26,6 +26,7 @@ from core.pose_math import (
     grasp_pose_to_flange_pose7,
     validate_grasp_pose,
 )
+from core.shape_align import compute_push_staging_xy
 from core.triangulation import triangulate_rays_world
 from core.vision_tools import (
     CameraCalibration,
@@ -54,6 +55,8 @@ class SkillConfig:
     max_held_bottom_offset_m: float = 0.080
     ik_search_step_m: float = 0.025
     neutral_yaw_tol_deg: float = 5.0
+    push_finger_half_width_m: float = 0.014
+    push_approach_margin_m: float = 0.015
 
 
 class ManipulationSkills:
@@ -534,17 +537,51 @@ class ManipulationSkills:
 
         x0, y0, z0 = loc.xyz_world
         z_top = float(loc.z_top_w) if loc.z_top_w is not None else float(z0)
-        z_hover, _ = self._find_reachable_clearance_pose(
-            arm, x0, y0, z_top + self.cfg.hover_clearance_m, z_top + self.cfg.min_hover_clearance_m, 0.0, cur_obs
-        )
-        z_contact = max(self.geom.table_z_w + self.cfg.min_table_clearance_m, float(z0))
         dx, dy, dz = (float(delta_xyz[0]), float(delta_xyz[1]), float(delta_xyz[2]))
+        horiz_dist = float(np.hypot(dx, dy))
+
+        if horiz_dist >= 0.005:
+            # Horizontal push/slide: project SAM footprint onto push direction to stage behind rear edge
+            obj_pts_xy: np.ndarray | None = None
+            ext = getattr(loc, "extremes_xy_w", None)
+            bbox = getattr(loc, "bbox_xy_w", None)
+            pts_list: list[list[float]] = []
+            if isinstance(ext, dict):
+                for v in ext.values():
+                    if isinstance(v, (list, tuple)) and len(v) == 2:
+                        pts_list.append([float(v[0]), float(v[1])])
+            if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+                bx0, by0, bx1, by1 = [float(v) for v in bbox]
+                pts_list.extend([[bx0, by0], [bx0, by1], [bx1, by0], [bx1, by1]])
+            if len(pts_list) >= 4:
+                obj_pts_xy = np.asarray(pts_list, dtype=np.float64)
+
+            (sx, sy), (ex, ey) = compute_push_staging_xy(
+                obj_xy=obj_pts_xy,
+                centroid_xy=(x0, y0),
+                delta_xy=(dx, dy),
+                finger_half_width_m=self.cfg.push_finger_half_width_m,
+                approach_margin_m=self.cfg.push_approach_margin_m,
+            )
+            z_contact = max(
+                self.geom.table_z_w + self.cfg.min_table_clearance_m,
+                0.5 * (self.geom.table_z_w + z_top),
+            )
+        else:
+            # Vertical press / tap directly above target center
+            sx, sy = x0, y0
+            ex, ey = x0 + dx, y0 + dy
+            z_contact = max(self.geom.table_z_w + self.cfg.min_table_clearance_m, float(z0))
+
+        z_hover, _ = self._find_reachable_clearance_pose(
+            arm, sx, sy, z_top + self.cfg.hover_clearance_m, z_top + self.cfg.min_hover_clearance_m, 0.0, cur_obs
+        )
         g_cmd = 0.0 if closed_gripper else 1.0
 
         steps = [
             KeyposeStep(
-                left={"x": x0, "y": y0, "z": z_hover, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": 0.0} if arm == "left" else None,
-                right={"x": x0, "y": y0, "z": z_hover, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": 0.0} if arm == "right" else None,
+                left={"x": sx, "y": sy, "z": z_hover, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": 0.0} if arm == "left" else None,
+                right={"x": sx, "y": sy, "z": z_hover, "pitch_deg": 0.0, "roll_deg": 0.0, "yaw_deg": 0.0} if arm == "right" else None,
                 left_gripper=g_cmd if arm == "left" else None,
                 right_gripper=g_cmd if arm == "right" else None,
                 mode="joint",
@@ -558,8 +595,8 @@ class ManipulationSkills:
                 speed="slow",
             ),
             KeyposeStep(
-                left={"x": x0 + dx, "y": y0 + dy, "z": max(self.geom.table_z_w + self.cfg.top_rim_inset_m, z_contact + dz)} if arm == "left" else None,
-                right={"x": x0 + dx, "y": y0 + dy, "z": max(self.geom.table_z_w + self.cfg.top_rim_inset_m, z_contact + dz)} if arm == "right" else None,
+                left={"x": ex, "y": ey, "z": max(self.geom.table_z_w + self.cfg.top_rim_inset_m, z_contact + dz)} if arm == "left" else None,
+                right={"x": ex, "y": ey, "z": max(self.geom.table_z_w + self.cfg.top_rim_inset_m, z_contact + dz)} if arm == "right" else None,
                 mode="cartesian",
                 speed="slow",
             ),
@@ -576,6 +613,8 @@ class ManipulationSkills:
             "status": rep.status,
             "arm": arm,
             "target": target_query,
+            "start_xy": [round(sx, 4), round(sy, 4)],
+            "end_xy": [round(ex, 4), round(ey, 4)],
             "delta_xyz": [round(dx, 4), round(dy, 4), round(dz, 4)],
             "total_env_steps": rep.total_env_steps,
             "reason": rep.reason,

@@ -916,3 +916,60 @@ class VisionToolkit:
             reprojection_err_m=sep,
             method="two_view_triangulation",
         )
+
+    def align_2d(
+        self,
+        img_rgb: np.ndarray,
+        calib: CameraCalibration,
+        source_query: str,
+        target_query: str,
+        plane_z_w: float = ARX_X5_TABLE_Z_W,
+        max_samples: int = 500,
+    ) -> dict[str, Any]:
+        """Registers two segmented 2D footprints on `plane_z_w` to compute (dx, dy, dtheta_deg, iou)."""
+        from core.shape_align import align_2d_point_sets
+
+        if self.vlm_point_fn is None or self.segment_fn is None:
+            return {"ok": False, "note": "align_2d requires both vlm_point_fn and segment_fn"}
+
+        H, W = img_rgb.shape[:2]
+        vis = annotate_grid_rgb(img_rgb)
+
+        def _extract_xy(q: str) -> np.ndarray | None:
+            prompt = (
+                f"Locate the center of '{q}' in this image. "
+                'Return ONLY compact JSON: {"point": [y, x]} with integer coordinates in [0, 1000] '
+                "(y=0 top, y=1000 bottom, x=0 left, x=1000 right)."
+            )
+            pt = parse_norm_point_json(self.vlm_point_fn(vis, prompt))
+            if pt is None:
+                return None
+            u, v = norm_yx_to_pixel_uv(pt, W, H)
+            mask = self.segment_fn(img_rgb, u, v)
+            if mask is None or mask.shape != (H, W):
+                return None
+            ys, xs = np.nonzero(mask)
+            if len(xs) < 6:
+                return None
+            if len(xs) > max_samples:
+                step = max(1, len(xs) // max_samples)
+                xs, ys = xs[::step], ys[::step]
+            pts: list[np.ndarray] = []
+            for ui, vi in zip(xs, ys):
+                p = ray_plane_intersect_world(float(ui), float(vi), calib, plane_z_w=plane_z_w)
+                if p is not None:
+                    pts.append(p[:2])
+            return np.stack(pts, axis=0) if len(pts) >= 6 else None
+
+        src_xy = _extract_xy(source_query)
+        if src_xy is None:
+            return {"ok": False, "note": f"Failed to segment source '{source_query}'"}
+        dst_xy = _extract_xy(target_query)
+        if dst_xy is None:
+            return {"ok": False, "note": f"Failed to segment target '{target_query}'"}
+
+        res = align_2d_point_sets(src_xy, dst_xy)
+        out = res.as_dict()
+        out["source_query"] = source_query
+        out["target_query"] = target_query
+        return out
