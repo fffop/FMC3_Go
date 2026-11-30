@@ -18,6 +18,7 @@ from core.memory_tool import EpisodeMemory
 from core.mono_depth_plugin import MonoDepthEstimator, build_optional_mono_depth_estimator
 from core.motion_executor import KeyposeMotionExecutor
 from core.sam_plugin import SAM21Segmenter, build_optional_sam_segmenter
+from core.vggt_plugin import VGGTMultiViewReconstructor, build_optional_vggt_reconstructor
 from core.vision_tools import CameraCalibration, VisionToolkit
 
 # Process-wide singletons for optional local pure-RGB vision plugins (loaded once per process;
@@ -26,6 +27,8 @@ _SAM_INITIALIZED: bool = False
 _CACHED_SAM_SEGMENTER: SAM21Segmenter | None = None
 _MONO_DEPTH_INITIALIZED: bool = False
 _CACHED_MONO_DEPTH: MonoDepthEstimator | None = None
+_VGGT_INITIALIZED: bool = False
+_CACHED_VGGT: VGGTMultiViewReconstructor | None = None
 
 
 def _get_process_sam_segmenter() -> SAM21Segmenter | None:
@@ -42,6 +45,14 @@ def _get_process_mono_depth_estimator() -> MonoDepthEstimator | None:
         _CACHED_MONO_DEPTH = build_optional_mono_depth_estimator()
         _MONO_DEPTH_INITIALIZED = True
     return _CACHED_MONO_DEPTH
+
+
+def _get_process_vggt_reconstructor() -> VGGTMultiViewReconstructor | None:
+    global _VGGT_INITIALIZED, _CACHED_VGGT
+    if not _VGGT_INITIALIZED:
+        _CACHED_VGGT = build_optional_vggt_reconstructor()
+        _VGGT_INITIALIZED = True
+    return _CACHED_VGGT
 
 
 def eval_one_episode(TASK_ENV: Any, model_client: Any) -> None:
@@ -80,10 +91,12 @@ def eval_one_episode(TASK_ENV: Any, model_client: Any) -> None:
     memory = EpisodeMemory()
     sam_seg = _get_process_sam_segmenter()
     mono_depth = _get_process_mono_depth_estimator()
+    vggt_rec = _get_process_vggt_reconstructor()
     vision = VisionToolkit(
         vlm_point_fn=make_vlm_point_fn(vlm_cfg, usage_tracker=usage_tracker),
         segment_fn=sam_seg,
         mono_depth_fn=mono_depth,
+        multiview_fn=vggt_rec.reconstruct if vggt_rec is not None else None,
     )
     agent = KeyposeAgentLoop(
         executor,

@@ -189,3 +189,13 @@
   - Attached 1 annotated `locate_3d_overlay` summary image after `locate_3d` turns so the VLM visually verifies every 3D point and grasp axis.
   - Raised `VLMClientConfig.max_tokens` from `2048` to `4096` to prevent mid-reasoning truncation under `reasoning_effort="medium"`.
 - Expanded `tests/test_motion_executor.py` (7 groups), `tests/test_vision_tools.py` (5 groups), and `tests/test_agent_loop.py` (2 groups). All 7 test suites + `tests/test_compliance.py` (0 violations) passed.
+
+## v2.0.0 (2026-11-30) — Multi-View 3D Reconstruction (`VGGT-1B`) + Physical Antipodal Grasp Foundation (`frozen_v2_0_0`)
+- Renamed policy package & brand to **FMC3-Go** (`XPolicyLab/policy/FMC3_Go`, standalone git repository).
+- Added `core/vggt_plugin.py`:
+  - Joint 3-view (`cam_head`, `cam_left_wrist`, `cam_right_wrist`) feed-forward 3D reconstruction via pinned `facebook/VGGT-1B@860abec7937da0a4c03c41d3c269c366e82abdf9` (BF16 CUDA, per-observation cached).
+  - Closed-form Sim(3) alignment (`compute_sim3_from_camera_poses`) anchoring VGGT's predicted camera extrinsics to exact robot-FK camera poses (`T_cam_to_world`) for true metric scale and fused multi-view world point clouds (zero simulator depth).
+- Added `core/grasp_synthesizer.py`:
+  - First-principles 3D parallel-jaw grasp synthesis (`synthesize_topdown_grasp`) replacing naive 2D mask PCA: local k-NN PCA outward normals, multi-height × multi-yaw antipodal force-closure scoring, volumetric midpoint centering, 3D finger-pad collision checking against surrounding scene + tabletop, and mid-body vertical stability preference.
+- Integrated into `core/vision_tools.py` (`VisionToolkit.locate_3d_multiview` + exact 3D finger-pad contact points in MOKA visual overlay), `core/agent_loop.py`, `deploy.py`, `install.sh`, and `download_weights.sh` (Rule 7 pinned revisions).
+- Added `tests/test_grasp_synthesizer.py` and `tests/test_vggt_plugin.py`. All 9 test suites + `tests/test_compliance.py` (0 violations) passed.

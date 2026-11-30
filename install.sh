@@ -13,11 +13,11 @@ import importlib
 for pkg in ("numpy", "PIL", "scipy", "cv2"):
     importlib.import_module(pkg)
 print("[FMC3-Go] Core dependencies OK (numpy, PIL, scipy, cv2).")
-for opt in ("torch", "transformers", "huggingface_hub"):
+for opt in ("torch", "transformers", "huggingface_hub", "vggt", "safetensors"):
     try:
         importlib.import_module(opt)
         print(f"[FMC3-Go] Vision plugin dependency OK: {opt}")
     except Exception:
         print(f"[FMC3-Go] Optional vision dependency missing: {opt}")
-print("[FMC3-Go] Run `bash download_weights.sh` to download pinned SAM2.1 & Depth-Anything-V2 weights.")
+print("[FMC3-Go] Run `bash download_weights.sh` to download pinned SAM2.1, Depth-Anything-V2 & VGGT-1B weights.")
 PY

@@ -718,9 +718,19 @@ class KeyposeAgentLoop:
                                 )
                                 result_obj = loc.as_dict()
                         else:
-                            loc = self.vision.locate_on_plane(
-                                head_img, query, calib=calibs_cur.get("cam_head"), plane_z_w=plane_z
-                            )
+                            views_rgb = {
+                                c: obs["vision"][c]["color"]
+                                for c in ("cam_head", "cam_left_wrist", "cam_right_wrist")
+                                if c in obs.get("vision", {}) and obs["vision"][c].get("color") is not None
+                            }
+                            if self.vision.multiview_fn is not None and len(views_rgb) >= 2:
+                                loc = self.vision.locate_3d_multiview(
+                                    views_rgb, calibs_cur, query, plane_z_w=plane_z
+                                )
+                            else:
+                                loc = self.vision.locate_on_plane(
+                                    head_img, query, calib=calibs_cur.get("cam_head"), plane_z_w=plane_z
+                                )
                             result_obj = loc.as_dict()
 
                         if result_obj.get("ok"):
@@ -729,6 +739,8 @@ class KeyposeAgentLoop:
                                 "xyz_world": result_obj.get("xyz_world"),
                                 "point_norm_yx": result_obj.get("point_norm_yx"),
                                 "recommended_grasp_yaw_deg": result_obj.get("recommended_grasp_yaw_deg"),
+                                "contact_left_w": result_obj.get("contact_left_w"),
+                                "contact_right_w": result_obj.get("contact_right_w"),
                             })
                             xyz_s = result_obj.get("xyz_world")
                             summary_parts.append(

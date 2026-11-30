@@ -135,11 +135,15 @@ class VisionLocationResult:
     recommended_grasp_yaw_deg: float | None = None
     minor_width_m: float | None = None
     major_length_m: float | None = None
+    antipodal_score: float | None = None
+    collision_free: bool | None = None
+    contact_left_w: tuple[float, float, float] | None = None
+    contact_right_w: tuple[float, float, float] | None = None
     method: str = "none"
     note: str = ""
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "ok": self.ok,
             "query": self.query,
             "point_norm_yx": list(self.point_norm_yx) if self.point_norm_yx else None,
@@ -153,6 +157,14 @@ class VisionLocationResult:
             "method": self.method,
             "note": self.note,
         }
+        if self.antipodal_score is not None:
+            d["antipodal_score"] = round(self.antipodal_score, 3)
+        if self.collision_free is not None:
+            d["collision_free"] = bool(self.collision_free)
+        if self.contact_left_w is not None and self.contact_right_w is not None:
+            d["contact_left_w"] = [round(v, 4) for v in self.contact_left_w]
+            d["contact_right_w"] = [round(v, 4) for v in self.contact_right_w]
+        return d
 
 
 def encode_rgb_jpeg_data_url(img_rgb: np.ndarray | Image.Image, quality: int = 85) -> str:
@@ -300,9 +312,18 @@ def render_located_targets_overlay_rgb(
             continue
 
         u, v = float(uv[0]), float(uv[1])
-        # Draw recommended parallel-jaw finger-opening axis in 3D if available
+        # Draw exact 3D antipodal finger-pad contact points if synthesized, else fall back to yaw bar
+        cl_w = t.get("contact_left_w")
+        cr_w = t.get("contact_right_w")
         grasp_yaw = t.get("recommended_grasp_yaw_deg")
-        if calib is not None and xyz is not None and len(xyz) == 3 and grasp_yaw is not None:
+        if calib is not None and cl_w is not None and cr_w is not None and len(cl_w) == 3 and len(cr_w) == 3:
+            uv_a = project_world_to_pixel(np.asarray(cl_w, dtype=np.float64), calib)
+            uv_b = project_world_to_pixel(np.asarray(cr_w, dtype=np.float64), calib)
+            if uv_a is not None and uv_b is not None:
+                draw.line([uv_a, uv_b], fill=color, width=2)
+                for end_uv in (uv_a, uv_b):
+                    draw.ellipse([(end_uv[0] - 3, end_uv[1] - 3), (end_uv[0] + 3, end_uv[1] + 3)], fill=color)
+        elif calib is not None and xyz is not None and len(xyz) == 3 and grasp_yaw is not None:
             yaw_rad = math.radians(float(grasp_yaw))
             jaw_dir = np.array([-math.cos(yaw_rad), -math.sin(yaw_rad), 0.0], dtype=np.float64)
             p_w = np.asarray(xyz, dtype=np.float64)
@@ -568,22 +589,141 @@ def extract_mask_grasp_geometry(
 
 
 class VisionToolkit:
-    """Stateless, task-agnostic RGB-only visual localization toolkit wrapping VLM pointing & optional SAM/mono-depth plugins."""
+    """Stateless, task-agnostic RGB-only visual localization toolkit wrapping VLM pointing,
+    SAM2.1, multi-view 3D reconstruction (VGGT-1B), mono-depth fallback, and 3D antipodal grasp synthesis."""
 
     def __init__(
         self,
         vlm_point_fn: Callable[[np.ndarray, str], str] | None = None,
         segment_fn: Callable[[np.ndarray, float, float], np.ndarray | None] | None = None,
         mono_depth_fn: Callable[[np.ndarray, CameraCalibration | None], np.ndarray | None] | None = None,
+        multiview_fn: Callable[[Mapping[str, np.ndarray], Mapping[str, CameraCalibration]], Any] | None = None,
     ) -> None:
         """
         vlm_point_fn(img_rgb, prompt_text) -> raw VLM text response containing {"point": [y, x]}.
-        segment_fn(img_rgb, u, v) -> optional (H, W) bool mask (e.g., SAM 2.1 Tiny) for PCA yaw & width.
+        segment_fn(img_rgb, u, v) -> optional (H, W) bool mask (e.g., SAM 2.1 Tiny).
         mono_depth_fn(img_rgb, calib) -> optional (H, W) float32 metric depth map estimated from RGB only.
+        multiview_fn(views_rgb, calibs) -> optional MultiViewReconstruction (VGGT-1B + FK Sim(3)).
         """
         self.vlm_point_fn = vlm_point_fn
         self.segment_fn = segment_fn
         self.mono_depth_fn = mono_depth_fn
+        self.multiview_fn = multiview_fn
+
+    def locate_3d_multiview(
+        self,
+        views_rgb: Mapping[str, np.ndarray],
+        calibs: Mapping[str, CameraCalibration],
+        query: str,
+        plane_z_w: float = ARX_X5_TABLE_Z_W,
+        use_grid: bool = True,
+    ) -> VisionLocationResult:
+        """Multi-view 3D localization + physical antipodal grasp synthesis (VGGT-1B + SAM2.1).
+
+        Falls back cleanly to `locate_on_plane` if multi-view reconstruction is unavailable.
+        """
+        head_img = views_rgb.get("cam_head")
+        head_calib = calibs.get("cam_head")
+        if head_img is None:
+            return VisionLocationResult(ok=False, query=query, note="cam_head unavailable")
+        if self.vlm_point_fn is None:
+            return VisionLocationResult(ok=False, query=query, note="vlm_point_fn not configured")
+
+        rec = None
+        if self.multiview_fn is not None and head_calib is not None and len(views_rgb) >= 2:
+            try:
+                rec = self.multiview_fn(views_rgb, calibs)
+            except Exception:
+                rec = None
+
+        if rec is None or "cam_head" not in getattr(rec, "point_maps_w", {}):
+            return self.locate_on_plane(head_img, query, calib=head_calib, plane_z_w=plane_z_w, use_grid=use_grid)
+
+        vis = annotate_grid_rgb(head_img) if use_grid else np.asarray(head_img, dtype=np.uint8)
+        prompt = (
+            f"Locate the center of '{query}' in this image. "
+            'Return ONLY compact JSON: {"point": [y, x]} with integer coordinates in [0, 1000] '
+            "(y=0 top, y=1000 bottom, x=0 left, x=1000 right)."
+        )
+        raw = self.vlm_point_fn(vis, prompt)
+        pt = parse_norm_point_json(raw)
+        if pt is None:
+            return VisionLocationResult(ok=False, query=query, note=f"Failed to parse point from VLM reply: {raw[:120]}")
+
+        H, W = head_img.shape[:2]
+        u, v = norm_yx_to_pixel_uv(pt, W, H)
+        pm_head = rec.point_maps_w["cam_head"]  # (H, W, 3)
+
+        # Gather 3D object points from SAM2 mask in VGGT's metric world point map
+        obj_pts: np.ndarray | None = None
+        if self.segment_fn is not None:
+            mask = self.segment_fn(head_img, u, v)
+            if mask is not None and mask.shape == (H, W):
+                m_pts = pm_head[mask].astype(np.float64)
+                m_pts = m_pts[np.all(np.isfinite(m_pts), axis=1)]
+                if len(m_pts) >= 12:
+                    # Fuse wrist-camera points from rec.scene_points_w inside the object's 3D volume
+                    scene_pts = getattr(rec, "scene_points_w", None)
+                    if scene_pts is not None and len(scene_pts) > 0:
+                        lo_xy = np.percentile(m_pts[:, :2], 3, axis=0) - 0.012
+                        hi_xy = np.percentile(m_pts[:, :2], 97, axis=0) + 0.012
+                        lo_z = max(plane_z_w + 0.004, float(np.percentile(m_pts[:, 2], 3)) - 0.01)
+                        hi_z = float(np.percentile(m_pts[:, 2], 98)) + 0.015
+                        in_box = (
+                            (scene_pts[:, 0] >= lo_xy[0]) & (scene_pts[:, 0] <= hi_xy[0])
+                            & (scene_pts[:, 1] >= lo_xy[1]) & (scene_pts[:, 1] <= hi_xy[1])
+                            & (scene_pts[:, 2] >= lo_z) & (scene_pts[:, 2] <= hi_z)
+                        )
+                        extra = scene_pts[in_box].astype(np.float64)
+                        obj_pts = np.vstack([m_pts, extra]) if len(extra) > 0 else m_pts
+                    else:
+                        obj_pts = m_pts
+
+        if obj_pts is not None and len(obj_pts) >= 12:
+            from core.grasp_synthesizer import GripperGeometry, synthesize_topdown_grasp
+
+            cand = synthesize_topdown_grasp(
+                obj_pts,
+                scene_points_w=getattr(rec, "scene_points_w", None),
+                cam_origin_w=head_calib.T_cam_to_world[:3, 3] if head_calib is not None else None,
+                geom=GripperGeometry(table_z_w=plane_z_w),
+            )
+            if cand is not None:
+                return VisionLocationResult(
+                    ok=True,
+                    query=query,
+                    point_norm_yx=pt,
+                    pixel_uv=(u, v),
+                    xyz_world=(float(cand.xyz_world[0]), float(cand.xyz_world[1]), float(cand.xyz_world[2])),
+                    z_top_w=float(cand.z_top_w),
+                    recommended_grasp_yaw_deg=float(cand.yaw_deg),
+                    minor_width_m=float(cand.jaw_width_m),
+                    antipodal_score=float(cand.antipodal_score),
+                    collision_free=bool(cand.collision_free),
+                    contact_left_w=(float(cand.contact_left_w[0]), float(cand.contact_left_w[1]), float(cand.contact_left_w[2])),
+                    contact_right_w=(float(cand.contact_right_w[0]), float(cand.contact_right_w[1]), float(cand.contact_right_w[2])),
+                    method="vggt_multiview_antipodal",
+                    note=f"cam_align_err={rec.cam_align_err_m*1000:.1f}mm",
+                )
+
+        # Fallback to median patch in VGGT head point map
+        ui = int(np.clip(round(u), 0, W - 1))
+        vi = int(np.clip(round(v), 0, H - 1))
+        patch = pm_head[max(0, vi - 3) : min(H, vi + 4), max(0, ui - 3) : min(W, ui + 4)].reshape(-1, 3)
+        patch = patch[np.all(np.isfinite(patch), axis=1)]
+        if len(patch) > 0:
+            xyz = np.median(patch, axis=0)
+            return VisionLocationResult(
+                ok=True,
+                query=query,
+                point_norm_yx=pt,
+                pixel_uv=(u, v),
+                xyz_world=(float(xyz[0]), float(xyz[1]), float(xyz[2])),
+                z_top_w=float(xyz[2]),
+                method="vggt_multiview_point",
+                note=f"cam_align_err={rec.cam_align_err_m*1000:.1f}mm",
+            )
+        return self.locate_on_plane(head_img, query, calib=head_calib, plane_z_w=plane_z_w, use_grid=use_grid)
 
     def locate_on_plane(
         self,

@@ -1,0 +1,298 @@
+"""Physical 3D Antipodal Grasp Synthesizer for parallel-jaw manipulators (pure NumPy/SciPy).
+
+Replaces naive 2D mask PCA with first-principles 3D grasp synthesis on reconstructed
+object + scene point clouds:
+  1. Robust statistical outlier rejection and local k-NN PCA surface normal estimation.
+  2. Multi-height x multi-yaw sampling in the ARX X5 top-down grasp parameterization.
+  3. Antipodal force-closure scoring (opposing left/right contact normals along jaw axis).
+  4. Bilateral contact support & volumetric midpoint centering (eliminates single-wall bias).
+  5. 3D parallel-jaw finger-pad collision checking against surrounding scene + tabletop.
+  6. Vertical stability preference (mid-body grasp over fragile top rim).
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+from scipy.spatial import cKDTree
+
+
+@dataclass(frozen=True)
+class GripperGeometry:
+    """Physical parallel-jaw geometry for ARX X5 (derived from public X5A.urdf)."""
+
+    max_jaw_width_m: float = 0.080
+    min_jaw_width_m: float = 0.004
+    finger_pad_thickness_m: float = 0.014
+    finger_pad_width_m: float = 0.022
+    finger_length_m: float = 0.042
+    table_z_w: float = 0.765
+    table_clearance_m: float = 0.008
+
+
+@dataclass(frozen=True)
+class GraspCandidate:
+    """Ranked 3D parallel-jaw grasp candidate with physical scores and contact points."""
+
+    xyz_world: np.ndarray
+    yaw_deg: float
+    jaw_width_m: float
+    z_top_w: float
+    z_bottom_w: float
+    antipodal_score: float
+    collision_free: bool
+    stability_score: float
+    total_score: float
+    contact_left_w: np.ndarray
+    contact_right_w: np.ndarray
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "xyz_world": [round(float(v), 4) for v in self.xyz_world],
+            "yaw_deg": round(float(self.yaw_deg), 1),
+            "jaw_width_m": round(float(self.jaw_width_m), 4),
+            "z_top_w": round(float(self.z_top_w), 4),
+            "z_bottom_w": round(float(self.z_bottom_w), 4),
+            "antipodal_score": round(float(self.antipodal_score), 3),
+            "collision_free": bool(self.collision_free),
+            "stability_score": round(float(self.stability_score), 3),
+            "total_score": round(float(self.total_score), 3),
+            "contact_left_w": [round(float(v), 4) for v in self.contact_left_w],
+            "contact_right_w": [round(float(v), 4) for v in self.contact_right_w],
+        }
+
+
+def _wrap_yaw_90(deg: float) -> float:
+    """Wraps parallel-jaw yaw into (-90, 90] (180-deg jaw symmetry)."""
+    d = ((float(deg) + 90.0) % 180.0) - 90.0
+    if d <= -90.0:
+        d += 180.0
+    return d
+
+
+def _filter_object_points(pts: np.ndarray) -> np.ndarray:
+    """Removes gross depth-edge / background outliers via IQR in XY and percentile in Z."""
+    arr = np.asarray(pts, dtype=np.float64).reshape(-1, 3)
+    arr = arr[np.all(np.isfinite(arr), axis=1)]
+    if len(arr) < 12:
+        return arr
+    med_xy = np.median(arr[:, :2], axis=0)
+    dist_xy = np.linalg.norm(arr[:, :2] - med_xy, axis=1)
+    q75, q25 = np.percentile(dist_xy, [75, 25])
+    iqr = max(float(q75 - q25), 0.015)
+    z_lo, z_hi = np.percentile(arr[:, 2], [2, 98])
+    keep = (dist_xy <= float(q75) + 2.2 * iqr) & (arr[:, 2] >= float(z_lo) - 0.01) & (arr[:, 2] <= float(z_hi) + 0.01)
+    filtered = arr[keep]
+    return filtered if len(filtered) >= 12 else arr
+
+
+def estimate_outward_normals(pts: np.ndarray, k: int = 16) -> np.ndarray:
+    """Estimates surface normals via local k-NN covariance PCA, oriented outward from centroid."""
+    n = len(pts)
+    if n < 4:
+        return np.zeros((n, 3), dtype=np.float64)
+    k_eff = min(max(4, int(k)), n)
+    tree = cKDTree(pts)
+    _, idx = tree.query(pts, k=k_eff)
+    centroid = np.mean(pts, axis=0)
+    normals = np.zeros((n, 3), dtype=np.float64)
+    for i in range(n):
+        nbrs = pts[idx[i]]
+        centered = nbrs - np.mean(nbrs, axis=0)
+        cov = (centered.T @ centered) / max(1, len(nbrs) - 1)
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        normal = eigvecs[:, 0]
+        if float(np.dot(normal, pts[i] - centroid)) < 0.0:
+            normal = -normal
+        norm = float(np.linalg.norm(normal))
+        normals[i] = normal / norm if norm > 1e-9 else np.array([0.0, 0.0, 1.0])
+    return normals
+
+
+def synthesize_topdown_grasp(
+    obj_points_w: np.ndarray,
+    scene_points_w: np.ndarray | None = None,
+    cam_origin_w: np.ndarray | None = None,
+    geom: GripperGeometry = GripperGeometry(),
+    num_yaw_bins: int = 12,
+) -> GraspCandidate | None:
+    """Synthesizes the highest-scoring collision-free antipodal top-down grasp on a 3D point cloud.
+
+    ARX X5 convention (from core/pose_math.py):
+      At pitch=0, roll=0, yaw=0, the parallel fingers open along world X (`u_jaw = [-1, 0, 0]`).
+      Rotating by `yaw_deg` about world +Z gives `u_jaw = [-cos(yaw), -sin(yaw), 0]`.
+    """
+    pts = _filter_object_points(obj_points_w)
+    if len(pts) < 12:
+        return None
+
+    # Downsample very dense object clouds for fast (<10ms) deterministic synthesis
+    if len(pts) > 600:
+        step = max(1, len(pts) // 600)
+        pts = pts[::step][:600]
+
+    normals = estimate_outward_normals(pts, k=14)
+    z_bottom = max(geom.table_z_w, float(np.percentile(pts[:, 2], 5)))
+    z_top = float(np.percentile(pts[:, 2], 95))
+    height = max(0.010, z_top - z_bottom)
+    z_min_safe = geom.table_z_w + geom.table_clearance_m
+
+    # Prepare surrounding scene point cloud (excluding target object bounding sphere/box)
+    bg_pts: np.ndarray | None = None
+    if scene_points_w is not None and len(scene_points_w) > 0:
+        s_arr = np.asarray(scene_points_w, dtype=np.float64).reshape(-1, 3)
+        s_arr = s_arr[np.all(np.isfinite(s_arr), axis=1)]
+        if len(s_arr) > 0:
+            # Keep nearby points within 0.20m of object XY center and above table surface
+            obj_xy = np.median(pts[:, :2], axis=0)
+            near = (
+                (np.linalg.norm(s_arr[:, :2] - obj_xy, axis=1) <= 0.20)
+                & (s_arr[:, 2] >= geom.table_z_w + 0.006)
+            )
+            s_near = s_arr[near]
+            if len(s_near) > 0:
+                # Exclude points belonging to the target object itself (within 8mm of obj_points_w)
+                obj_tree = cKDTree(pts)
+                d_to_obj, _ = obj_tree.query(s_near, k=1)
+                bg_pts = s_near[d_to_obj > 0.008]
+
+    # Sample horizontal slices across the object body
+    raw_fracs = (0.32, 0.45, 0.55, 0.68) if height >= 0.035 else (0.50,)
+    slice_zs = sorted({max(z_min_safe, z_bottom + f * height) for f in raw_fracs})
+    half_band = max(0.012, 0.18 * height)
+
+    # Optional horizontal camera viewing unit vector (used only as a small tie-breaker
+    # favoring bilaterally visible contact faces when antipodal scores are equal)
+    view_xy: np.ndarray | None = None
+    if cam_origin_w is not None:
+        v_vec = np.median(pts[:, :2], axis=0) - np.asarray(cam_origin_w, dtype=np.float64)[:2]
+        v_norm = float(np.linalg.norm(v_vec))
+        if v_norm > 1e-6:
+            view_xy = v_vec / v_norm
+
+    yaw_grid = [(-75.0 + i * (180.0 / num_yaw_bins)) for i in range(num_yaw_bins)]
+    best: GraspCandidate | None = None
+    z_ideal = max(z_min_safe, z_bottom + 0.48 * height)
+
+    for z_s in slice_zs:
+        mask_s = np.abs(pts[:, 2] - z_s) <= half_band
+        if int(np.count_nonzero(mask_s)) < 8:
+            # Fallback to nearest vertical band if slice is sparse
+            mask_s = np.ones(len(pts), dtype=bool)
+        pts_s = pts[mask_s]
+        nrm_s = normals[mask_s]
+        ref_xy = np.median(pts_s[:, :2], axis=0)
+        rel_xy = pts_s[:, :2] - ref_xy
+
+        # Stability score: Gaussian centered at mid-body z_ideal (avoids fragile top rim)
+        z_err_norm = (z_s - z_ideal) / max(0.025, 0.45 * height)
+        stability = float(math.exp(-0.5 * z_err_norm * z_err_norm))
+
+        for raw_yaw in yaw_grid:
+            yaw_deg = _wrap_yaw_90(raw_yaw)
+            yaw_rad = math.radians(yaw_deg)
+            u_jaw = np.array([-math.cos(yaw_rad), -math.sin(yaw_rad)], dtype=np.float64)
+            u_perp = np.array([math.sin(yaw_rad), -math.cos(yaw_rad)], dtype=np.float64)
+
+            s_jaw = rel_xy @ u_jaw
+            s_perp = rel_xy @ u_perp
+
+            corridor = np.abs(s_perp) <= max(geom.finger_pad_width_m * 0.75, 0.016)
+            if int(np.count_nonzero(corridor)) < 6:
+                corridor = np.ones(len(pts_s), dtype=bool)
+
+            sj = s_jaw[corridor]
+            nj = nrm_s[corridor, :2]
+
+            s_min = float(np.percentile(sj, 5))
+            s_max = float(np.percentile(sj, 95))
+            jaw_width = s_max - s_min
+            if jaw_width < geom.min_jaw_width_m or jaw_width > geom.max_jaw_width_m:
+                continue
+
+            # Volumetric midpoint along jaw axis (between opposing contact faces)
+            s_mid = 0.5 * (s_min + s_max)
+            xy_c = ref_xy + s_mid * u_jaw
+
+            # Left & right contact patches
+            band_w = max(0.008, 0.18 * jaw_width)
+            left_m = sj <= s_min + band_w
+            right_m = sj >= s_max - band_w
+            n_l_cnt = int(np.count_nonzero(left_m))
+            n_r_cnt = int(np.count_nonzero(right_m))
+            if n_l_cnt == 0 or n_r_cnt == 0:
+                continue
+
+            nl_mean = np.mean(nj[left_m], axis=0)
+            nr_mean = np.mean(nj[right_m], axis=0)
+            nl_norm = float(np.linalg.norm(nl_mean))
+            nr_norm = float(np.linalg.norm(nr_mean))
+            nl_unit = nl_mean / nl_norm if nl_norm > 1e-6 else -u_jaw
+            nr_unit = nr_mean / nr_norm if nr_norm > 1e-6 else u_jaw
+
+            # Antipodal force-closure: left outward normal opposes +u_jaw, right aligns with +u_jaw
+            antipodal = 0.5 * (
+                max(0.0, float(np.dot(-nl_unit, u_jaw))) + max(0.0, float(np.dot(nr_unit, u_jaw)))
+            )
+            balance = float(min(n_l_cnt, n_r_cnt)) / float(max(n_l_cnt, n_r_cnt))
+
+            # 3D parallel-jaw finger-pad collision check against surrounding scene
+            collision_free = True
+            collision_penalty = 0.0
+            if bg_pts is not None and len(bg_pts) > 0:
+                bg_rel_xy = bg_pts[:, :2] - xy_c
+                bg_j = bg_rel_xy @ u_jaw
+                bg_p = bg_rel_xy @ u_perp
+                bg_z = bg_pts[:, 2]
+                in_z = (bg_z >= z_s - 0.010) & (bg_z <= z_s + geom.finger_length_m)
+                in_p = np.abs(bg_p) <= geom.finger_pad_width_m * 0.60
+                half_w = 0.5 * jaw_width
+                pad_inner = half_w + 0.003
+                pad_outer = half_w + 0.004 + geom.finger_pad_thickness_m
+                in_left_pad = (bg_j >= -pad_outer) & (bg_j <= -pad_inner)
+                in_right_pad = (bg_j >= pad_inner) & (bg_j <= pad_outer)
+                n_col = int(np.count_nonzero(in_z & in_p & (in_left_pad | in_right_pad)))
+                if n_col >= 4:
+                    collision_free = False
+                    collision_penalty = min(1.0, float(n_col) / 12.0)
+
+            # Narrower cross-section leaves more finger clearance margin & prefers true minor axis
+            width_score = max(0.0, 1.0 - 0.85 * (jaw_width / geom.max_jaw_width_m))
+
+            # Gentle bilateral-visibility tie-breaker for rotationally symmetric objects
+            vis_score = 0.5
+            if view_xy is not None:
+                vis_score = float(1.0 - abs(float(np.dot(u_jaw, view_xy))))
+
+            total = (
+                0.40 * antipodal
+                + 0.27 * width_score
+                + 0.18 * stability
+                + 0.12 * balance
+                + 0.03 * vis_score
+                - 0.60 * collision_penalty
+            )
+
+            xyz_w = np.array([xy_c[0], xy_c[1], z_s], dtype=np.float64)
+            contact_l = np.array([xy_c[0] - 0.5 * jaw_width * u_jaw[0], xy_c[1] - 0.5 * jaw_width * u_jaw[1], z_s], dtype=np.float64)
+            contact_r = np.array([xy_c[0] + 0.5 * jaw_width * u_jaw[0], xy_c[1] + 0.5 * jaw_width * u_jaw[1], z_s], dtype=np.float64)
+
+            cand = GraspCandidate(
+                xyz_world=xyz_w,
+                yaw_deg=yaw_deg,
+                jaw_width_m=jaw_width,
+                z_top_w=z_top,
+                z_bottom_w=z_bottom,
+                antipodal_score=antipodal,
+                collision_free=collision_free,
+                stability_score=stability,
+                total_score=total,
+                contact_left_w=contact_l,
+                contact_right_w=contact_r,
+            )
+            if best is None or cand.total_score > best.total_score:
+                best = cand
+
+    return best

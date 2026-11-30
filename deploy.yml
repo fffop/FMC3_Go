@@ -4,7 +4,7 @@ host: localhost
 port: 18500
 bench_name: RoboDojo
 task_name: null
-ckpt_name: frozen_v1_5_0
+ckpt_name: frozen_v2_0_0
 env_cfg_type: arx_x5
 seed: 0
 action_type: joint
