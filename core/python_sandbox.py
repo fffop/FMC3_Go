@@ -147,6 +147,8 @@ class CellExecutionResult:
     error: str | None
     total_env_steps: int
     had_motion: bool
+    finished: bool = False
+    finish_summary: str = ""
     snapshots: list[tuple[str, np.ndarray]] = field(default_factory=list)
     located_targets: list[dict[str, Any]] = field(default_factory=list)
     final_obs: Mapping[str, Any] = field(default_factory=dict)
@@ -158,6 +160,9 @@ class CellExecutionResult:
             "had_motion": self.had_motion,
             "total_env_steps": int(self.total_env_steps),
         }
+        if self.finished:
+            out["finished"] = True
+            out["finish_summary"] = self.finish_summary
         if self.error is not None:
             out["error"] = self.error
         if self.snapshots:
@@ -194,6 +199,8 @@ class RobotCellProxy:
         self._total_env_steps = 0
         self._had_motion = False
         self._motion_calls = 0
+        self._finished = False
+        self._finish_summary = ""
         self._snapshots: list[tuple[str, np.ndarray]] = []
         self._located_targets: list[dict[str, Any]] = []
 
@@ -219,7 +226,13 @@ class RobotCellProxy:
 
     # ---- State Primitives ----
     def is_done(self) -> bool:
-        return bool(self._is_done_fn())
+        return bool(self._is_done_fn()) or self._finished
+
+    def finish(self, summary: str = "") -> dict[str, Any]:
+        """Signals that all task requirements are verified complete and cleanly ends the episode."""
+        self._finished = True
+        self._finish_summary = str(summary or "Task completed")
+        return {"ok": True, "finished": True, "summary": self._finish_summary}
 
     def workspace_bounds(self) -> dict[str, Any]:
         return {
@@ -570,6 +583,8 @@ class PythonCellSandbox:
             error=err_msg,
             total_env_steps=proxy._total_env_steps,
             had_motion=proxy._had_motion,
+            finished=proxy._finished,
+            finish_summary=proxy._finish_summary,
             snapshots=proxy._snapshots,
             located_targets=proxy._located_targets,
             final_obs=proxy._obs,

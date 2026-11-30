@@ -66,7 +66,7 @@ FROZEN_SYSTEM_PROMPT = """You are a general-purpose bimanual robot manipulation 
 2. **Pre-localize static destinations before occluding the head camera**: On Turn 1 (when both arms are parked clear of the workspace), locate static destinations so you can pass `target_xyz` directly to `place_object` even if an arm later blocks `cam_head`.
 3. **Prefer `run_python` (Python Cell) for multi-step closed-loop routines and geometric math**:
    - Inside `run_python(code)`, you have a persistent per-episode Python environment with `np`, `math`, `memory` (dict), and `robot`:
-     - **State**: `robot.state()`, `robot.tcp_pose(arm)`, `robot.gripper_width(arm)`, `robot.is_holding(arm)`, `robot.workspace_bounds()`, `robot.is_done()`
+     - **State**: `robot.state()`, `robot.tcp_pose(arm)`, `robot.gripper_width(arm)`, `robot.is_holding(arm)`, `robot.workspace_bounds()`, `robot.is_done()`, `robot.finish(summary="")`
      - **Perception & Triangulation**: `robot.locate(query)`, `robot.active_measure(arm, target_query, approx_xyz=None)` (calibrated head+wrist ray triangulation for millimeter 3D accuracy), `robot.pixel_ray(view, u, v)`, `robot.triangulate(rays)`, `robot.snapshot(view="all")`
      - **Closed-loop Skills**: `robot.pick(arm, target_query, approx_xyz=None, yaw_deg=None, grasp_z_offset_m=0.0, use_wrist_servo=True)`, `robot.place(arm, target_query, target_xyz=None, z_offset_m=0.01, yaw_deg=None, release=True, use_wrist_servo=False)`, `robot.push(arm, target_query, delta_xyz)` (prefer `robot.place` over raw `move_to` when placing held objects so orientation & bottom clearance are preserved automatically)
      - **Atomic Motion**: `robot.move_to(arm, x=..., y=..., z=..., pitch_deg=..., roll_deg=..., yaw_deg=..., gripper=..., mode="joint"|"cartesian", speed="normal"|"slow")`, `robot.set_gripper(arm, width)`, `robot.look_at(arm, x, y, z=None)`, `robot.move_keyposes(keyposes)`
@@ -76,6 +76,7 @@ FROZEN_SYSTEM_PROMPT = """You are a general-purpose bimanual robot manipulation 
    - Use `active_measure` whenever single-view depth looks uncertain (thin, tall, shiny, or elevated targets) to triangulate exact 3D coordinates from calibrated head + wrist rays.
 5. After each motion turn, inspect `status`, `gripper_contact`, and the updated camera views to verify progress; if a grasp misses or stalls, recover cleanly within this episode.
 6. Use `episode_memory` or the Python `memory` dict to track completed stages or observed sequences within the current episode.
+7. Once all task requirements (including any requested return-to-home pose) are visually verified complete, call `finish_episode` (or `robot.finish()` inside `run_python`) to cleanly end the episode.
 """
 
 
@@ -288,6 +289,20 @@ def build_tool_schemas(enable_demo_tool: bool = True) -> list[dict[str, Any]]:
                         },
                     },
                     "required": ["arm", "target_query"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "finish_episode",
+                "description": "Cleanly end the current episode once all task requirements have been visually verified complete.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "summary": {"type": "string", "description": "Brief summary of completed stages"},
+                    },
+                    "required": [],
                 },
             },
         },
@@ -695,9 +710,11 @@ class KeyposeAgentLoop:
         total_env_steps = 0
         tool_calls_executed = 0
         consecutive_api_errors = 0
+        consecutive_no_tool_turns = 0
+        finished_by_agent = False
 
         for turn in range(1, max_agent_turns + 1):
-            if is_done_fn():
+            if is_done_fn() or finished_by_agent:
                 break
             self._turn_count = turn
             calibs_cur = _live_calibs(obs)
@@ -745,9 +762,20 @@ class KeyposeAgentLoop:
                 "tool_calls": tool_calls,
             })
             if not tool_calls:
+                consecutive_no_tool_turns += 1
+                if consecutive_no_tool_turns >= 2 and total_env_steps > 0:
+                    print(
+                        f"[KeyposeAgent] turn={turn}/{max_agent_turns} Agent confirmed completion with no further tool calls; ending episode cleanly.",
+                        flush=True,
+                    )
+                    finished_by_agent = True
+                    break
                 nudge_msg = {
                     "role": "user",
-                    "content": "Please invoke one of the available tools to inspect or execute the next sparse keyposes.",
+                    "content": (
+                        "If the task is completely finished, call `finish_episode` to end the episode cleanly; "
+                        "otherwise invoke a tool to execute the next step."
+                    ),
                 }
                 self._messages.append(nudge_msg)
                 turn_msgs.append(nudge_msg)
@@ -760,6 +788,7 @@ class KeyposeAgentLoop:
                     "messages": turn_msgs,
                 })
                 continue
+            consecutive_no_tool_turns = 0
 
             extra_images_for_next_user: list[dict[str, Any]] = []
             located_this_turn: list[dict[str, Any]] = []
@@ -1060,6 +1089,8 @@ class KeyposeAgentLoop:
                         total_env_steps += cell_res.total_env_steps
                         if cell_res.had_motion:
                             has_motion = True
+                        if cell_res.finished:
+                            finished_by_agent = True
                         if cell_res.located_targets:
                             has_locate = True
                             located_this_turn.extend(cell_res.located_targets)
@@ -1110,6 +1141,12 @@ class KeyposeAgentLoop:
                                 calibs=calibs_cur,
                             )
                         )
+
+                    elif fn_name == "finish_episode":
+                        finished_by_agent = True
+                        summary_txt = str(args.get("summary") or "Task completed")
+                        result_obj = {"ok": True, "finished": True, "summary": summary_txt}
+                        summary_parts.append(f"finish_episode({summary_txt[:40]})")
 
                     elif fn_name == "episode_memory":
                         result_obj = self.memory.tool_dispatch(
@@ -1176,6 +1213,7 @@ class KeyposeAgentLoop:
             "turns": self._turn_count,
             "tool_calls": tool_calls_executed,
             "total_env_steps": total_env_steps,
-            "done": bool(is_done_fn()),
+            "done": bool(is_done_fn()) or finished_by_agent,
+            "finished_by_agent": finished_by_agent,
             "usage": self.usage_tracker.as_dict(),
         }
