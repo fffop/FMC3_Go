@@ -1,6 +1,6 @@
 """Automated RoboDojo Agent Track Compliance Gate.
 
-Runs static checks across the entire keypose_agent directory to prevent accidental
+Runs static checks across the entire FMC3_Go directory to prevent accidental
 rule violations (task-specific routing, task names in code/prompts, recipe/guide
 files, manual cv2.imdecode, or hidden checker thresholds).
 """

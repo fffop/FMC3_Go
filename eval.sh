@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 # ==================== Argument definitions ====================
-policy_name=keypose_agent
+policy_name=FMC3_Go
 bench_name=${1}
 task_name=${2}
 ckpt_name=${3}

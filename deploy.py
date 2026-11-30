@@ -129,7 +129,7 @@ def eval_one_episode_batch(TASK_ENV: Any, model_client: Any) -> None:
     num_envs = int(getattr(TASK_ENV, "num_envs", 1) or 1)
     if num_envs > 1:
         raise NotImplementedError(
-            f"keypose_agent is configured with eval_batch: false (got num_envs={num_envs}). "
+            f"FMC3_Go is configured with eval_batch: false (got num_envs={num_envs}). "
             "Run with num_envs=1 / eval_batch=false."
         )
     eval_one_episode(TASK_ENV, model_client)

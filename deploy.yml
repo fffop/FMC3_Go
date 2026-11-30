@@ -1,4 +1,4 @@
-policy_name: keypose_agent
+policy_name: FMC3_Go
 protocol: ws
 host: localhost
 port: 18500
