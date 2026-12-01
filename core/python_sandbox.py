@@ -419,10 +419,13 @@ class RobotCellProxy:
                 "reason": "ok" if sol is not None else "IK unreachable",
             }
         eff_mode = "cartesian" if (mode == "auto" and self.is_holding(arm)) else ("joint" if mode == "auto" else mode)
-        return self.move_to(
+        rep = self.move_to(
             arm=arm, x=x, y=y, z=z, pitch_deg=pitch_deg, roll_deg=roll_deg, yaw_deg=yaw_deg,
             gripper=gripper, mode=eff_mode, speed=speed,
         )
+        if rep.get("status") not in ("reached", None):
+            print(f"[goto {arm} -> {rep.get('status')}] {rep.get('reason', '')}")
+        return rep
 
     # [Motion 2/4] gripper(arm, width)
     def gripper(self, arm: str, width: float, dwell_steps: int = 8) -> dict[str, Any]:
@@ -512,7 +515,11 @@ class RobotCellProxy:
         }
 
     def state(self) -> dict[str, Any]:
-        out: dict[str, Any] = {"done": self.is_done()}
+        out: dict[str, Any] = {
+            "done": self.is_done(),
+            "table_z_w": self._geom.table_z_w,
+            "workspace_z_bounds": list(self._geom.workspace_z_bounds),
+        }
         for arm in ARMS:
             if f"{arm}_ee_pose" in self._obs.get("state", {}):
                 p = self.tcp_pose(arm)
