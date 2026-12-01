@@ -420,6 +420,29 @@ class RobotCellProxy:
                 "reachable": sol is not None,
                 "reason": "ok" if sol is not None else "IK unreachable",
             }
+        # Auto safe-transit (pre-approach): when mode="auto" commands a long horizontal move (>8cm)
+        # directly into a low tabletop pose (<8cm above table), automatically transit overhead first
+        # and descend vertically so the arm never sweeps diagonally through tabletop objects.
+        if mode == "auto" and z is not None and (x is not None or y is not None):
+            cur_p0 = self.tcp_pose(arm)
+            tx0 = cur_p0["x"] if x is None else float(x)
+            ty0 = cur_p0["y"] if y is None else float(y)
+            tz0 = float(z)
+            if math.hypot(tx0 - cur_p0["x"], ty0 - cur_p0["y"]) > 0.08 and tz0 < self._geom.table_z_w + 0.08:
+                z_safe = min(self._geom.max_world_z_m, max(cur_p0["z"], tz0 + 0.10, self._geom.table_z_w + 0.12))
+                rep_hi = self.goto(
+                    arm=arm, x=tx0, y=ty0, z=z_safe,
+                    pitch_deg=pitch_deg, roll_deg=roll_deg, yaw_deg=yaw_deg,
+                    gripper=gripper, mode="auto", speed=speed, dry_run=False,
+                )
+                if rep_hi.get("status") != "reached":
+                    return rep_hi
+                return self.goto(
+                    arm=arm, x=tx0, y=ty0, z=tz0,
+                    pitch_deg=pitch_deg, roll_deg=roll_deg, yaw_deg=yaw_deg,
+                    gripper=gripper, mode="cartesian", speed="slow", dry_run=False,
+                )
+
         # Auto idle-arm retract: if the other arm is empty and physically obstructing the target XY,
         # smoothly tuck it back to home first to prevent bimanual interference & camera occlusion.
         other = "right" if arm == "left" else "left"
