@@ -61,7 +61,7 @@ _FORBIDDEN_CALLS = frozenset({
     "getattr", "setattr", "delattr", "globals", "locals", "vars", "input", "breakpoint",
 })
 _MAX_STDOUT_CHARS = 4000
-_MAX_MOTION_CALLS_PER_CELL = 24
+_MAX_MOTION_CALLS_PER_CELL = 80
 
 
 def _validate_ast(code: str) -> str | None:
