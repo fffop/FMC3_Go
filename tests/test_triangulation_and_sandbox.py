@@ -151,7 +151,35 @@ def test_python_sandbox_security_and_persistence() -> None:
     assert "5.0 -0.15 True 0.8" in r2.stdout
     assert len(r2.snapshots) == 1
 
-    # 4. Episode reset wipes variables completely
+    # 4. HexaShell 14 atomic tools smoke check (dry_run goto, things, image, camera, to_world, to_pixel, find, wait, home)
+    sandbox.set_initial_obs(obs, instruction="Test instruction")
+    r_hex = sandbox.execute_cell(
+        "assert robot.task() == 'Test instruction'\n"
+        "dr = robot.goto('left', x=-0.15, y=-0.05, z=0.90, pitch_deg=0, roll_deg=0, yaw_deg=0, dry_run=True)\n"
+        "assert dr['ok'] and dr['reachable']\n"
+        "robot.things('anchor', [0.1, 0.2, 0.77])\n"
+        "assert robot.things('anchor') == [0.1, 0.2, 0.77]\n"
+        "img = robot.image('cam_head')\n"
+        "assert img is not None and img.shape == (480, 640, 3)\n"
+        "cam = robot.camera('cam_head')\n"
+        "assert cam['K'].shape == (3, 3)\n"
+        "tw = robot.to_world('cam_head', 320, 240)\n"
+        "assert tw['plane_xyz'] is not None\n"
+        "uv = robot.to_pixel('cam_head', tw['plane_xyz'])\n"
+        "assert uv is not None and abs(uv[0] - 320) < 1.5\n"
+        "f = robot.find('obj', 'cam_head')\n"
+        "assert f['ok']\n"
+        "w = robot.wait(2)\n"
+        "assert w['ok'] and w['total_env_steps'] == 2\n"
+        "h = robot.home('both')\n"
+        "assert h['ok'] and h['status'] == 'returned_home'\n"
+        "print('HEXASHELL_14_OK')\n",
+        executor, vision, skills, mem, obs, _step, lambda: False,
+    )
+    assert r_hex.ok, f"HexaShell 14 check failed: {r_hex.error}"
+    assert "HEXASHELL_14_OK" in r_hex.stdout
+
+    # 5. Episode reset wipes variables completely
     sandbox.reset()
     mem.reset()
     r3 = sandbox.execute_cell("print(val)", executor, vision, skills, mem, obs, _step, lambda: False)

@@ -76,16 +76,37 @@ def eval_one_episode(TASK_ENV: Any, model_client: Any) -> None:
     env_idx = int(getattr(TASK_ENV, "env_idx", 0))
     planner = RoboDojoCuRoboAdapter(robot_manager, env_idx=env_idx)
     executor = KeyposeMotionExecutor(planner)
-    model_name = os.environ.get("KEYPOSE_MODEL_NAME", "gemini-robotics-er-2-preview")
+    # Dual-model split:
+    #   - Brain (System 2 RUA coder): gemini-3.1-pro-preview-customtools (strongest coding + tool use)
+    #   - 2D Pointing specialist:     gemini-robotics-er-2-preview (fast, cheap, embodied pointing)
+    api_base = os.environ.get("KEYPOSE_API_BASE", "https://generativelanguage.googleapis.com/v1beta/openai")
+    api_key_env = os.environ.get("KEYPOSE_API_KEY_ENV", "GEMINI_API_KEY")
+    model_name = os.environ.get("KEYPOSE_MODEL_NAME", "gemini-3.1-pro-preview-customtools")
+    point_model_name = os.environ.get("KEYPOSE_POINT_MODEL_NAME", "gemini-robotics-er-2-preview")
+
+    is_pro = "pro" in model_name.lower()
     is_flash = "flash" in model_name.lower() and "robotics" not in model_name.lower()
+    default_in_usd = "2.0" if is_pro else ("0.5" if is_flash else "1.0")
+    default_out_usd = "12.0" if is_pro else ("3.0" if is_flash else "5.0")
+    max_budget_usd = float(os.environ.get("KEYPOSE_MAX_BUDGET_USD", "1.0"))
+
     vlm_cfg = VLMClientConfig(
-        api_base=os.environ.get("KEYPOSE_API_BASE", "https://generativelanguage.googleapis.com/v1beta/openai"),
+        api_base=api_base,
         model_name=model_name,
-        api_key_env=os.environ.get("KEYPOSE_API_KEY_ENV", "GEMINI_API_KEY"),
+        api_key_env=api_key_env,
         reasoning_effort=os.environ.get("KEYPOSE_REASONING_EFFORT", "medium") or None,
-        input_usd_per_1m=float(os.environ.get("KEYPOSE_INPUT_USD_1M", "0.5" if is_flash else "1.0")),
-        output_usd_per_1m=float(os.environ.get("KEYPOSE_OUTPUT_USD_1M", "3.0" if is_flash else "5.0")),
-        max_budget_usd=float(os.environ.get("KEYPOSE_MAX_BUDGET_USD", "1.5")),
+        input_usd_per_1m=float(os.environ.get("KEYPOSE_INPUT_USD_1M", default_in_usd)),
+        output_usd_per_1m=float(os.environ.get("KEYPOSE_OUTPUT_USD_1M", default_out_usd)),
+        max_budget_usd=max_budget_usd,
+    )
+    point_vlm_cfg = VLMClientConfig(
+        api_base=api_base,
+        model_name=point_model_name,
+        api_key_env=api_key_env,
+        reasoning_effort=None,
+        input_usd_per_1m=1.0,
+        output_usd_per_1m=5.0,
+        max_budget_usd=max_budget_usd,
     )
     usage_tracker = VLMUsageTracker()
     demo_root = os.environ.get("KEYPOSE_OFFICIAL_DEMO_ROOT") or None
@@ -95,7 +116,7 @@ def eval_one_episode(TASK_ENV: Any, model_client: Any) -> None:
     mono_depth = _get_process_mono_depth_estimator()
     moge_est = _get_process_moge_estimator()
     vision = VisionToolkit(
-        vlm_point_fn=make_vlm_point_fn(vlm_cfg, usage_tracker=usage_tracker),
+        vlm_point_fn=make_vlm_point_fn(point_vlm_cfg, usage_tracker=usage_tracker),
         segment_fn=sam_seg,
         mono_depth_fn=mono_depth,
         multiview_fn=moge_est.reconstruct if moge_est is not None else None,

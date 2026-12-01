@@ -49,87 +49,70 @@ from core.vision_tools import (
 from core.visual_servo import EyeInHandVisualServo
 
 # Single frozen, 100% task-agnostic System Prompt used identically across all tasks.
-FROZEN_SYSTEM_PROMPT = """You are a general-purpose bimanual robot manipulation agent controlling two 6-DoF arms (left and right) with parallel-jaw grippers.
+FROZEN_SYSTEM_PROMPT = """You are a general-purpose bimanual robot coding agent (RUA) controlling two 6-DoF arms (left and right) with parallel-jaw grippers via interactive Python cells (`run_python`).
 
 ## Coordinate & Pose Conventions
-- Positions (x, y, z) are in METERS in the world frame and refer to the GRASP POINT (center of the finger pads), not the wrist flange.
-- Orientations (pitch_deg, roll_deg, yaw_deg) are in DEGREES measured relative to a straight-down top-down grasp (0, 0, 0):
-  - pitch_deg=0, roll_deg=0, yaw_deg=0 means the gripper points straight downward toward the table.
-  - IMPORTANT: The robot's initial home pose has pitch_deg=90 (pointing horizontally forward). For top-down tabletop grasping, lifting, or placing, ALWAYS explicitly set pitch_deg=0, roll_deg=0 — do NOT copy pitch_deg=90 from the initial state.
-  - Positive/negative yaw_deg rotates the gripper about the vertical axis.
-- Gripper opening is normalized in [0.0, 1.0]: 1.0 = fully open, 0.0 = fully closed.
-  - IMPORTANT: When holding, lifting, or carrying an object, ALWAYS keep gripper=0.0 in subsequent keyposes to maintain clamping force — never copy the measured gripper width (e.g. 0.5) from observations, as that releases clamping force.
-- Both world-frame grasp poses and robot-centric (+x forward, +y left, +z above tabletop) coordinates are provided in observations.
+- Positions `(x, y, z)` are in METERS in the world frame and refer to the GRASP POINT (center of the finger pads), not the wrist flange.
+- Orientations `(pitch_deg, roll_deg, yaw_deg)` are in DEGREES relative to a straight-down top-down grasp `(0, 0, 0)`:
+  - `pitch_deg=0, roll_deg=0, yaw_deg=0`: gripper points straight downward toward the table; `+yaw_deg` rotates CCW about world `+Z`.
+  - IMPORTANT: The initial home pose has `pitch_deg=90` (pointing forward). For top-down tabletop manipulation, ALWAYS explicitly set `pitch_deg=0, roll_deg=0`.
+- Gripper opening is normalized in `[0.0, 1.0]`: `1.0` = fully open, `0.0` = fully closed.
+  - When holding/carrying an object, ALWAYS keep `gripper=0.0` (never copy the measured width like `0.5` from observations, as that releases clamping force).
 
-## General Manipulation Principles
-1. Inspect the cameras first; if an official demonstration video is available for the current episode, you may call `inspect_demo_test_time` once to understand the visual stages.
-2. **Static-vs-Dynamic Memory Principle**: On Turn 1 (when both arms are parked clear of `cam_head`), measure all static destinations/landmarks ONCE and save them into `memory` (or call `robot.align_2d` once so the clean static target footprint is cached for the episode). Later, only re-localize dynamic objects that have moved — never re-measure occluded static targets.
-3. **Prefer `run_python` (Python Cell) for multi-step closed-loop routines and geometric math**:
-   - Inside `run_python(code)`, you have a persistent per-episode Python environment with `np`, `math`, `memory` (dict), and `robot`:
-     - **State**: `robot.state()`, `robot.tcp_pose(arm)`, `robot.gripper_width(arm)`, `robot.is_holding(arm)`, `robot.workspace_bounds()`, `robot.is_done()`, `robot.finish(summary="")`
-     - **Perception & Triangulation**: `robot.locate(query)`, `robot.align_2d(source_query, target_query)` (360-deg 2D rigid shape registration returning `dx_m, dy_m, dtheta_deg, current_iou, lever_arm_xy_w`), `robot.active_measure(arm, target_query, approx_xyz=None)` (calibrated head+wrist ray triangulation for millimeter 3D accuracy), `robot.pixel_ray(view, u, v)`, `robot.triangulate(rays)`, `robot.snapshot(view="all")`
-     - **Closed-loop Skills**: `robot.pick(arm, target_query, approx_xyz=None, yaw_deg=None, grasp_z_offset_m=0.0, use_wrist_servo=True)`, `robot.place(arm, target_query, target_xyz=None, z_offset_m=0.01, yaw_deg=None, release=True, use_wrist_servo=False)`, `robot.push(arm, target_query, delta_xyz)`, `robot.rotate_in_plane(arm, target_query, dtheta_deg, lift_m=0.0)` (prefer `robot.place` over raw `move_to` when placing held objects so orientation & bottom clearance are preserved automatically)
-     - **Atomic Motion**: `robot.move_to(arm, x=..., y=..., z=..., pitch_deg=..., roll_deg=..., yaw_deg=..., gripper=..., mode="joint"|"cartesian", speed="normal"|"slow")`, `robot.set_gripper(arm, width)`, `robot.return_home(arm="both", open_grippers=True)`, `robot.look_at(arm, x, y, z=None)`, `robot.move_keyposes(keyposes)`
-   - Batch coherent multi-step stages (e.g., locate -> pick -> verify `res["ok"]` -> retry once with adjusted offset if missed -> place -> store state in `memory`) in a single Python cell and `print(...)` concise status.
-4. You may also invoke `pick_object`, `place_object`, `push_or_slide`, `active_measure`, `locate_3d`, `crop_zoom`, `execute_keyposes`, or `episode_memory` directly as standalone tools.
-   - Choose the arm closer to the target object (left arm for objects on the left side, right arm for objects on the right side).
-   - Use `active_measure` whenever single-view depth looks uncertain (thin, tall, shiny, or elevated targets) to triangulate exact 3D coordinates from calibrated head + wrist rays.
-5. After each motion turn, inspect `status`, `gripper_contact`, and the updated camera views to verify progress; if a grasp misses or stalls, recover cleanly within this episode.
-6. Use `episode_memory` or the Python `memory` dict to track completed stages or observed sequences within the current episode.
-7. Once all task requirements are visually verified complete, call `robot.return_home()` (if returning to initial poses is required) and then `finish_episode` (or `robot.finish()` inside `run_python`) to cleanly end the episode.
+## Minimal Orthogonal Robot API (inside `run_python`, with persistent `np`, `math`, `memory`, `robot`)
+- **Motion (4)**:
+  - `robot.goto(arm, x=None, y=None, z=None, pitch_deg=None, roll_deg=None, yaw_deg=None, gripper=None, mode="auto", speed="normal", dry_run=False)` — moves arm (`mode="auto"` locks orientation in Cartesian while holding; `dry_run=True` checks IK reachability in 1ms with 0 steps).
+  - `robot.gripper(arm, width, dwell_steps=8)` — opens (`1.0`) or closes (`0.0`) gripper and returns `{ok, width, holding, contact}`.
+  - `robot.home(arm="both", open_grippers=True)` — exact joint-space return to episode-start pose.
+  - `robot.wait(steps=5)` — holds current joints to let physics settle.
+- **Perception (5)**:
+  - `robot.look(view="all", label="")` — attaches fresh RGB frame(s) for visual inspection after this cell.
+  - `robot.find(query, view="cam_head")` — 2D pointing + SAM mask -> `{ok, point_uv, bbox_uv, area_px, mask (bool HxW)}`.
+  - `robot.measure(query, arm=None, plane_z_w=None, approx_xyz=None)` — 3D world pose, `z_top_w`, `bbox_xy_w`, `extremes_xy_w`, `recommended_grasp_yaw_deg`; pass `arm="left"|"right"` for **active head+wrist ray triangulation** (~1mm 3D accuracy, immune to monocular depth bias).
+  - `robot.to_world(view, u, v, plane_z_w=None)` — calibrated pixel -> `{ray_origin, ray_dir, plane_xyz}`.
+  - `robot.to_pixel(view, xyz_w)` — projects world `[x, y, z]` -> `[u, v]` in `view`.
+  - Also available: `robot.triangulate(rays)` (closed-form N-view ray intersection) and `robot.align_2d(source_query, target_query)` (360-deg 2D rigid shape registration returning `dx_m, dy_m, dtheta_deg, current_iou, lever_arm_xy_w`; caches clean static target footprint within the episode).
+- **State & Memory (5)**:
+  - `robot.task()` — official task instruction.
+  - `robot.state()` — current dual-arm poses, robot-centric coords, gripper widths, `holding`, `done`.
+  - `robot.things(name=None, value=None)` — ephemeral per-episode scene memory (synced with `memory`).
+  - `robot.image(view="cam_head")` — raw `(H, W, 3)` uint8 RGB `np.ndarray` for NumPy geometry/color analysis.
+  - `robot.camera(view="cam_head")` — calibrated `K` (3x3) and live FK `T_cam_to_world` (4x4).
+
+## General Operating Principles
+1. **Static-vs-Dynamic Scene Memory**: On Turn 1 (when arms are clear of `cam_head`), measure static landmarks/targets ONCE and store them in `robot.things(...)` (or call `robot.align_2d` once to cache static target geometry). Later, only re-measure dynamic objects that have moved.
+2. **Closed-Loop Code Composition**: Batch coherent multi-step routines inside a single `run_python` cell — check `dry_run=True` for tight reaches, verify `holding` after closing the gripper, use wrist-camera triangulation (`measure(..., arm=...)` or `to_world` + `triangulate`) whenever millimeter precision matters, and `print(...)` concise status.
+3. **Choose the closer arm** (`left` for left-side targets, `right` for right-side targets) and keep movements smooth (`speed="slow"` near contact).
+4. **Clean Completion**: Visually verify all task requirements are satisfied, call `robot.home()` if returning to initial poses is requested, then call `robot.finish(summary)` (or `finish_episode`).
 """
 
 
 def build_tool_schemas(enable_demo_tool: bool = True) -> list[dict[str, Any]]:
-    """Returns the frozen, task-agnostic OpenAI function-calling tool schema list."""
+    """Returns the minimal, frozen, task-agnostic RUA tool schema list."""
     tools: list[dict[str, Any]] = [
+        {
+            "type": "function",
+            "function": {
+                "name": "run_python",
+                "description": (
+                    "Execute a sandboxed Python cell with persistent per-episode variables (`np`, `math`, `memory`, `robot`) "
+                    "exposing the 14 orthogonal atomic robot tools (Motion: goto/gripper/home/wait; Perception: look/find/measure/to_world/to_pixel + triangulate/align_2d; State: task/state/things/image/camera)."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "string", "description": "Python code to execute in the robot cell sandbox"},
+                    },
+                    "required": ["code"],
+                },
+            },
+        },
         {
             "type": "function",
             "function": {
                 "name": "observe",
                 "description": "Return the latest multi-view RGB camera frames and current dual-arm grasp-point poses & gripper states.",
                 "parameters": {"type": "object", "properties": {}, "required": []},
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "crop_zoom",
-                "description": "Crop and upscale a normalized [ymin, xmin, ymax, xmax] (0..1000) region of a camera view for fine inspection.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "view": {"type": "string", "enum": ["cam_head", "cam_left_wrist", "cam_right_wrist"]},
-                        "bbox_norm_yx": {
-                            "type": "array",
-                            "items": {"type": "integer"},
-                            "minItems": 4,
-                            "maxItems": 4,
-                        },
-                    },
-                    "required": ["view", "bbox_norm_yx"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "locate_3d",
-                "description": "Locate a target described in natural language using RGB-only 2D pointing with monocular-depth/two-view/plane 3D lifting and optional SAM mask PCA (zero simulator ground-truth depth).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": {"type": "string"},
-                        "mode": {"type": "string", "enum": ["plane", "two_views"], "default": "plane"},
-                        "plane_z_w": {"type": "number", "default": 0.765},
-                        "aux_view": {
-                            "type": "string",
-                            "enum": ["auto", "cam_left_wrist", "cam_right_wrist"],
-                            "default": "auto",
-                        },
-                    },
-                    "required": ["query"],
-                },
             },
         },
         {
@@ -149,152 +132,6 @@ def build_tool_schemas(enable_demo_tool: bool = True) -> list[dict[str, Any]]:
         {
             "type": "function",
             "function": {
-                "name": "pick_object",
-                "description": "Closed-loop coarse-to-fine pick: locates target in cam_head, hovers, centers via eye-in-hand wrist-camera visual servoing (<3mm), descends slowly, grasps, lifts, and verifies holding.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "arm": {"type": "string", "enum": ["left", "right"]},
-                        "target_query": {"type": "string", "description": "Natural-language description of the object to pick"},
-                        "approx_xyz": {
-                            "type": "array",
-                            "items": {"type": "number"},
-                            "minItems": 3,
-                            "maxItems": 3,
-                            "description": "Optional pre-measured world [x, y, z] (e.g. from active_measure) to skip coarse monocular locate",
-                        },
-                        "yaw_deg": {"type": "number", "description": "Optional explicit top-down grasp yaw in degrees; omit to use synthesized antipodal yaw"},
-                        "grasp_z_offset_m": {"type": "number", "default": 0.0, "description": "Optional vertical adjustment in meters (negative = grasp lower)"},
-                        "use_wrist_servo": {"type": "boolean", "default": True},
-                    },
-                    "required": ["arm", "target_query"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "place_object",
-                "description": "Orientation-preserving closed-loop place: transits level above destination (never tilts held object), descends slowly, releases, and retracts vertically.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "arm": {"type": "string", "enum": ["left", "right"]},
-                        "target_query": {"type": "string", "description": "Natural-language description of destination (object, area, or spot)"},
-                        "target_xyz": {
-                            "type": "array",
-                            "items": {"type": "number"},
-                            "minItems": 3,
-                            "maxItems": 3,
-                            "description": "Optional pre-located world [x, y, z] of destination (bypasses cam_head re-localization when arm occludes view)",
-                        },
-                        "z_offset_m": {"type": "number", "default": 0.01, "description": "Extra vertical clearance above destination in meters"},
-                        "yaw_deg": {"type": "number", "description": "Optional placement yaw in degrees; omit to keep current yaw"},
-                        "release": {"type": "boolean", "default": True},
-                        "use_wrist_servo": {"type": "boolean", "default": False},
-                    },
-                    "required": ["arm", "target_query"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "push_or_slide",
-                "description": "Closed-loop linear contact primitive for pushing, sliding, or pressing a target by delta_xyz [dx, dy, dz] meters.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "arm": {"type": "string", "enum": ["left", "right"]},
-                        "target_query": {"type": "string"},
-                        "delta_xyz": {
-                            "type": "array",
-                            "items": {"type": "number"},
-                            "minItems": 3,
-                            "maxItems": 3,
-                        },
-                        "closed_gripper": {"type": "boolean", "default": True},
-                    },
-                    "required": ["arm", "target_query", "delta_xyz"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "execute_keyposes",
-                "description": "Execute a sparse, ordered sequence of 6-DoF grasp-point keyposes (and optional gripper targets) for left and/or right arms.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "keyposes": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "left": {"type": "object", "description": "Partial world grasp-point dict: x, y, z, pitch_deg, roll_deg, yaw_deg"},
-                                    "right": {"type": "object", "description": "Partial world grasp-point dict: x, y, z, pitch_deg, roll_deg, yaw_deg"},
-                                    "left_gripper": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                                    "right_gripper": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                                    "mode": {"type": "string", "enum": ["joint", "cartesian"], "default": "joint"},
-                                    "speed": {"type": "string", "enum": ["normal", "slow"], "default": "normal"},
-                                    "gripper_dwell_steps": {"type": "integer", "minimum": 1, "maximum": 15, "default": 6},
-                                },
-                            },
-                            "minItems": 1,
-                            "maxItems": 8,
-                        },
-                    },
-                    "required": ["keyposes"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "run_python",
-                "description": (
-                    "Execute a sandboxed Python cell with persistent per-episode variables (`np`, `math`, `memory`, `robot`). "
-                    "Use this to batch multi-step perception, geometric math, closed-loop skills (`robot.pick`, `robot.place`, "
-                    "`robot.push`, `robot.active_measure`), atomic motion (`robot.move_to`, `robot.look_at`), and conditional retries."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "code": {"type": "string", "description": "Python code to execute in the robot cell sandbox"},
-                    },
-                    "required": ["code"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "active_measure",
-                "description": (
-                    "Active calibrated multi-view RGB ray triangulation: moves the arm's wrist camera above `target_query` "
-                    "and intersects calibrated cam_head + cam_wrist rays for exact 3D world coordinates without monocular depth bias."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "arm": {"type": "string", "enum": ["left", "right"]},
-                        "target_query": {"type": "string"},
-                        "approx_xyz": {
-                            "type": "array",
-                            "items": {"type": "number"},
-                            "minItems": 3,
-                            "maxItems": 3,
-                            "description": "Optional coarse world [x, y, z] vantage hint",
-                        },
-                    },
-                    "required": ["arm", "target_query"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
                 "name": "finish_episode",
                 "description": "Cleanly end the current episode once all task requirements have been visually verified complete.",
                 "parameters": {
@@ -303,22 +140,6 @@ def build_tool_schemas(enable_demo_tool: bool = True) -> list[dict[str, Any]]:
                         "summary": {"type": "string", "description": "Brief summary of completed stages"},
                     },
                     "required": [],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "episode_memory",
-                "description": "Read or write ephemeral working memory for the current episode (cleared automatically on episode reset).",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "op": {"type": "string", "enum": ["set", "get", "append_event", "set_plan", "mark_step", "list"]},
-                        "key": {"type": "string"},
-                        "value": {},
-                    },
-                    "required": ["op"],
                 },
             },
         },
@@ -689,7 +510,9 @@ class KeyposeAgentLoop:
         """Runs a single isolated episode until `is_done_fn()` or `max_agent_turns`."""
         self.reset()
         obs = initial_obs
-        self.sandbox.set_initial_obs(obs)
+        extra = obs.get("extra_info") or {}
+        instruction = str(extra.get("detailed_instruction") or obs.get("instruction") or "")
+        self.sandbox.set_initial_obs(obs, instruction=instruction)
         explicit_calibs = calibs
 
         def _live_calibs(cur_obs: Mapping[str, Any]) -> Mapping[str, CameraCalibration]:
@@ -700,8 +523,6 @@ class KeyposeAgentLoop:
         calibs_cur = _live_calibs(obs)
 
         # Only official instruction from obs["extra_info"]["detailed_instruction"] or obs["instruction"]
-        extra = obs.get("extra_info") or {}
-        instruction = str(extra.get("detailed_instruction") or obs.get("instruction") or "")
         self._instruction = instruction
         self._initial_obs_content = self._build_obs_content(
             obs, f"Task Instruction:\n{instruction}\n\nInitial state:", calibs=calibs_cur

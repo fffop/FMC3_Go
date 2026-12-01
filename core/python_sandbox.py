@@ -35,7 +35,10 @@ from core.pose_math import (
     ARMS,
     DEFAULT_GEOMETRY,
     EmbodimentGeometry,
+    GraspPose,
     flange_pose7_to_grasp_pose,
+    grasp_pose_to_flange_pose7,
+    validate_grasp_pose,
     world_xyz_to_robot_xyz,
 )
 from core.skill_primitives import ManipulationSkills
@@ -43,8 +46,13 @@ from core.triangulation import triangulate_rays_world
 from core.vision_tools import (
     CameraCalibration,
     VisionToolkit,
+    annotate_grid_rgb,
     build_arx_x5_calibrations,
+    norm_yx_to_pixel_uv,
+    parse_norm_point_json,
     pixel_to_world_ray,
+    project_world_to_pixel,
+    ray_plane_intersect_world,
 )
 
 _ALLOWED_IMPORTS = frozenset({"math", "json", "collections", "itertools", "statistics", "numpy", "time"})
@@ -195,6 +203,7 @@ class RobotCellProxy:
         calibs_fn: Callable[[Mapping[str, Any]], Mapping[str, CameraCalibration]],
         real_stdout: Any = None,
         home_joints: Mapping[str, np.ndarray] | None = None,
+        instruction: str = "",
     ) -> None:
         self._executor = executor
         self._vision = vision
@@ -207,6 +216,7 @@ class RobotCellProxy:
         self._calibs_fn = calibs_fn
         self._real_stdout = real_stdout
         self._home_joints = dict(home_joints or {})
+        self._instruction = str(instruction or "")
         self._total_env_steps = 0
         self._had_motion = False
         self._motion_calls = 0
@@ -234,6 +244,224 @@ class RobotCellProxy:
         else:
             self._obs = self._step_fn(action)
         return self._obs
+
+    # ---- HexaShell 14 Orthogonal Atomic Tools (Motion 4, Perception 5, State 5) ----
+
+    # [State 1/5] task()
+    def task(self) -> str:
+        """Returns the official task instruction string for the current episode."""
+        return self._instruction
+
+    # [State 2/5] state() — already defined below; [State 3/5] things()
+    def things(self, name: str | None = None, value: Any = None) -> Any:
+        """Ephemeral per-episode scene-memory registry (cleared on reset).
+
+        - `robot.things()` -> dict of all stored static landmarks / objects.
+        - `robot.things("red_block")` -> retrieve stored entry (or None).
+        - `robot.things("red_block", val)` -> store/update entry.
+        """
+        if name is None:
+            return dict(self._memory._kv)
+        if value is None:
+            return self._memory._kv.get(str(name))
+        self._memory._kv[str(name)] = value
+        return value
+
+    # [State 4/5] image(view)
+    def image(self, view: str = "cam_head") -> np.ndarray | None:
+        """Returns a copy of the latest (H, W, 3) uint8 RGB image array for NumPy analysis."""
+        img = self._obs.get("vision", {}).get(view, {}).get("color")
+        return np.asarray(img, dtype=np.uint8).copy() if img is not None else None
+
+    # [State 5/5] camera(view)
+    def camera(self, view: str = "cam_head") -> dict[str, Any]:
+        """Returns calibrated pinhole intrinsics `K` and live FK extrinsics `T_cam_to_world`."""
+        calibs = self._calibs_fn(self._obs)
+        if view not in calibs:
+            raise ValueError(f"Camera {view!r} not calibrated (available: {list(calibs.keys())})")
+        c = calibs[view]
+        return {
+            "view": view,
+            "width": int(c.width),
+            "height": int(c.height),
+            "convention": c.convention,
+            "K": c.K.copy(),
+            "T_cam_to_world": c.T_cam_to_world.copy(),
+        }
+
+    # [Perception 1/5] look(view, label)
+    def look(self, view: str = "all", label: str = "") -> dict[str, Any]:
+        """Captures fresh camera frame(s) to be shown to the VLM after this cell finishes."""
+        return self.snapshot(view=view, label=label)
+
+    # [Perception 2/5] find(query, view)
+    def find(self, query: str, view: str = "cam_head") -> dict[str, Any]:
+        """Runs 2D VLM pointing (ER-2) + SAM 2.1 segmentation on `view`.
+
+        Returns pixel center `(u, v)`, 2D bbox, mask area, and the boolean `(H, W)` `mask` array.
+        """
+        img = self._obs.get("vision", {}).get(view, {}).get("color")
+        if img is None:
+            return {"ok": False, "note": f"Camera {view!r} unavailable"}
+        if self._vision.vlm_point_fn is None:
+            return {"ok": False, "note": "vlm_point_fn unavailable"}
+        H, W = img.shape[:2]
+        vis = annotate_grid_rgb(img)
+        prompt = (
+            f"Locate the center of '{query}' in this image. "
+            'Return ONLY compact JSON: {"point": [y, x]} with integer coordinates in [0, 1000]. '
+            'If not visible, return {"point": [-1, -1]}.'
+        )
+        pt = parse_norm_point_json(self._vision.vlm_point_fn(vis, prompt))
+        if pt is None:
+            return {"ok": False, "query": query, "view": view, "note": "target not visible"}
+        u, v = norm_yx_to_pixel_uv(pt, W, H)
+        mask_arr: np.ndarray | None = None
+        bbox_uv: list[float] | None = None
+        area_px = 0
+        if self._vision.segment_fn is not None:
+            m = self._vision.segment_fn(img, u, v)
+            if m is not None and m.shape == (H, W) and int(np.count_nonzero(m)) >= 10:
+                mask_arr = np.asarray(m, dtype=bool)
+                ys, xs = np.nonzero(mask_arr)
+                u, v = float(np.median(xs)), float(np.median(ys))
+                bbox_uv = [float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max())]
+                area_px = int(xs.size)
+        return {
+            "ok": True,
+            "query": query,
+            "view": view,
+            "point_uv": [round(u, 1), round(v, 1)],
+            "bbox_uv": bbox_uv,
+            "area_px": area_px,
+            "mask": mask_arr,
+        }
+
+    # [Perception 3/5] measure(query, arm=None, plane_z_w=None)
+    def measure(
+        self,
+        query: str,
+        arm: str | None = None,
+        plane_z_w: float | None = None,
+        approx_xyz: list[float] | None = None,
+    ) -> dict[str, Any]:
+        """Measures 3D world pose, height, and 2D footprint of `query`.
+
+        - If `arm` is omitted: single-view MoGe-2 / SAM 3D measurement (0 env steps).
+        - If `arm` is 'left' or 'right': active calibrated head + wrist ray triangulation
+          (millimeter accuracy, immune to monocular depth scale bias).
+        """
+        if arm in ARMS:
+            return self.active_measure(arm=arm, target_query=query, approx_xyz=approx_xyz)
+        return self.locate(query=query, plane_z_w=plane_z_w)
+
+    # [Perception 4/5] to_world(view, u, v, plane_z_w=None)
+    def to_world(self, view: str, u: float, v: float, plane_z_w: float | None = None) -> dict[str, Any]:
+        """Converts pixel `(u, v)` in `view` to a calibrated 3D world ray and plane intersection."""
+        calibs = self._calibs_fn(self._obs)
+        if view not in calibs:
+            raise ValueError(f"Camera {view!r} not calibrated")
+        o, d = pixel_to_world_ray(float(u), float(v), calibs[view])
+        pz = self._geom.table_z_w if plane_z_w is None else float(plane_z_w)
+        hit = ray_plane_intersect_world(float(u), float(v), calibs[view], plane_z_w=pz)
+        return {
+            "ray_origin": [round(float(x), 5) for x in o],
+            "ray_dir": [round(float(x), 5) for x in d],
+            "plane_xyz": [round(float(x), 4) for x in hit] if hit is not None else None,
+        }
+
+    # [Perception 5/5] to_pixel(view, xyz_w)
+    def to_pixel(self, view: str, xyz_w: Any) -> list[float] | None:
+        """Projects a 3D world point `[x, y, z]` into pixel coordinates `[u, v]` in `view`."""
+        calibs = self._calibs_fn(self._obs)
+        if view not in calibs:
+            raise ValueError(f"Camera {view!r} not calibrated")
+        uv = project_world_to_pixel(np.asarray(xyz_w, dtype=np.float64).reshape(3), calibs[view])
+        return [round(float(uv[0]), 1), round(float(uv[1]), 1)] if uv is not None else None
+
+    # [Motion 1/4] goto(arm, ..., dry_run=False)
+    def goto(
+        self,
+        arm: str,
+        x: float | None = None,
+        y: float | None = None,
+        z: float | None = None,
+        pitch_deg: float | None = None,
+        roll_deg: float | None = None,
+        yaw_deg: float | None = None,
+        gripper: float | None = None,
+        mode: str = "auto",
+        speed: str = "normal",
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Moves `arm` TCP to target world grasp-point pose (or checks IK reachability when `dry_run=True`)."""
+        if arm not in ARMS:
+            raise ValueError(f"Invalid arm: {arm!r}")
+        if dry_run:
+            cur = self.tcp_pose(arm)
+            gp = GraspPose(
+                x=cur["x"] if x is None else float(x),
+                y=cur["y"] if y is None else float(y),
+                z=cur["z"] if z is None else float(z),
+                pitch_deg=cur["pitch_deg"] if pitch_deg is None else float(pitch_deg),
+                roll_deg=cur["roll_deg"] if roll_deg is None else float(roll_deg),
+                yaw_deg=cur["yaw_deg"] if yaw_deg is None else float(yaw_deg),
+            )
+            ok_b, msg_b = validate_grasp_pose(arm, gp, geom=self._geom)
+            if not ok_b:
+                return {"ok": False, "reachable": False, "reason": msg_b}
+            cur_q = np.asarray(self._obs["state"][f"{arm}_arm_joint_state"], dtype=np.float64).reshape(-1)
+            f7 = grasp_pose_to_flange_pose7(gp, geom=self._geom)
+            sol = self._executor.planner.solve_ik(arm, cur_q, f7)
+            return {
+                "ok": sol is not None,
+                "reachable": sol is not None,
+                "reason": "ok" if sol is not None else "IK unreachable",
+            }
+        eff_mode = "cartesian" if (mode == "auto" and self.is_holding(arm)) else ("joint" if mode == "auto" else mode)
+        return self.move_to(
+            arm=arm, x=x, y=y, z=z, pitch_deg=pitch_deg, roll_deg=roll_deg, yaw_deg=yaw_deg,
+            gripper=gripper, mode=eff_mode, speed=speed,
+        )
+
+    # [Motion 2/4] gripper(arm, width)
+    def gripper(self, arm: str, width: float, dwell_steps: int = 8) -> dict[str, Any]:
+        """Sets gripper opening in [0.0 (closed), 1.0 (open)] and reports contact/holding status."""
+        rep = self.set_gripper(arm=arm, width=float(width), dwell_steps=int(dwell_steps))
+        return {
+            "ok": rep.get("status") == "reached",
+            "width": round(self.gripper_width(arm), 3),
+            "holding": self.is_holding(arm),
+            "contact": (rep.get("gripper_contact") or {}).get(arm, "unknown"),
+            "total_env_steps": rep.get("total_env_steps", 0),
+        }
+
+    # [Motion 3/4] home(arm)
+    def home(self, arm: str = "both", open_grippers: bool = True) -> dict[str, Any]:
+        """Exact joint-space return to episode-start pose."""
+        return self.return_home(arm=arm, open_grippers=open_grippers)
+
+    # [Motion 4/4] wait(steps)
+    def wait(self, steps: int = 5) -> dict[str, Any]:
+        """Holds current joint pose for `steps` simulation ticks so physical contacts settle."""
+        self._guard_motion_budget()
+        self._had_motion = True
+        st = self._obs.get("state", {})
+        if "left_arm_joint_state" not in st or "right_arm_joint_state" not in st:
+            return {"ok": False, "total_env_steps": 0}
+        lq = np.asarray(st["left_arm_joint_state"], dtype=np.float64).reshape(-1)
+        rq = np.asarray(st["right_arm_joint_state"], dtype=np.float64).reshape(-1)
+        lg = self.gripper_width("left")
+        rg = self.gripper_width("right")
+        n = max(1, min(30, int(steps)))
+        taken = 0
+        for _ in range(n):
+            if self._is_done_fn():
+                break
+            self._tracked_step(_make_joint_action(lq, rq, lg, rg))
+            taken += 1
+        self._total_env_steps += taken
+        return {"ok": True, "total_env_steps": taken}
 
     # ---- State Primitives ----
     def is_done(self) -> bool:
@@ -634,6 +862,7 @@ class PythonCellSandbox:
         self.geom = geom
         self._ns: dict[str, Any] = {}
         self._home_joints: dict[str, np.ndarray] = {}
+        self._instruction: str = ""
         self.reset()
 
     def reset(self) -> None:
@@ -645,15 +874,17 @@ class PythonCellSandbox:
             "memory": {},
         }
         self._home_joints = {}
+        self._instruction = ""
 
-    def set_initial_obs(self, obs: Mapping[str, Any]) -> None:
-        """Records exact episode-start joint angles for `robot.return_home()` (cleared on `reset()`)."""
+    def set_initial_obs(self, obs: Mapping[str, Any], instruction: str = "") -> None:
+        """Records exact episode-start joint angles & instruction (cleared on `reset()`)."""
         st = obs.get("state") or {}
         self._home_joints = {
             a: np.asarray(st[f"{a}_arm_joint_state"], dtype=np.float64).reshape(-1).copy()
             for a in ARMS
             if f"{a}_arm_joint_state" in st
         }
+        self._instruction = str(instruction or "")
 
     def summarize_vars(self, max_vars: int = 24, max_val_chars: int = 160) -> dict[str, str]:
         """Returns compact previews of user-defined Python cell variables for context continuity."""
@@ -665,11 +896,15 @@ class PythonCellSandbox:
             if len(out) >= max_vars:
                 break
             try:
-                if isinstance(v, dict) and "xyz_world" in v:
+                if isinstance(v, np.ndarray):
+                    s = f"<ndarray shape={v.shape} dtype={v.dtype}>"
+                elif isinstance(v, dict) and "xyz_world" in v:
                     s = json.dumps(
                         {fk: v[fk] for fk in ("ok", "xyz_world", "z_top_w", "bbox_xy_w", "extremes_xy_w", "recommended_grasp_yaw_deg") if fk in v},
                         ensure_ascii=False,
                     )
+                elif isinstance(v, dict) and "mask" in v:
+                    s = json.dumps({fk: v[fk] for fk in ("ok", "query", "view", "point_uv", "bbox_uv", "area_px") if fk in v}, ensure_ascii=False)
                 else:
                     s = repr(v)
             except Exception:
@@ -711,6 +946,7 @@ class PythonCellSandbox:
             calibs_fn=get_calibs,
             real_stdout=real_stdout,
             home_joints=self._home_joints,
+            instruction=self._instruction,
         )
         self._ns["robot"] = proxy
         # Keep sandbox `memory` dict synced with EpisodeMemory scratchpad

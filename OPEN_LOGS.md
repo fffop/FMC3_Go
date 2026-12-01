@@ -228,3 +228,15 @@
   - `core/skill_primitives.py`: Wired `head_ray_w` into `pick_object` wrist servoing and added `active_measure` (active head+wrist calibrated ray triangulation).
   - `core/agent_loop.py`: Exposed `run_python` and `active_measure` in `build_tool_schemas()`, updated `FROZEN_SYSTEM_PROMPT` (100% task-agnostic), and wired `PythonCellSandbox` into `KeyposeAgentLoop` with full per-episode `reset()` hygiene.
 - **Verification**: All 12 offline unit test suites + `tests/test_compliance.py` (`0 violations` across 55 task names) passed.
+
+### 2026-11-30 — v5.0.0 (`frozen_v5_0_0`): Pure-Agent RUA Architecture — Dual-Model (`gemini-3.1-pro-preview-customtools` + `gemini-robotics-er-2-preview`) & HexaShell 14 Orthogonal Atomic Tools
+- **Dual-Model Specialization (`deploy.py`)**:
+  - System 2 RUA coding brain: `gemini-3.1-pro-preview-customtools` (default, overridable via `KEYPOSE_MODEL_NAME`, hard per-episode budget guard `KEYPOSE_MAX_BUDGET_USD=1.0`).
+  - 2D embodied pointing specialist: `gemini-robotics-er-2-preview` (`KEYPOSE_POINT_MODEL_NAME`), sharing unified `VLMUsageTracker`.
+- **HexaShell 14 Orthogonal Atomic Tools (`core/python_sandbox.py`)**:
+  - Motion (4): `goto(..., dry_run=False)`, `gripper`, `home`, `wait`.
+  - Perception (5): `look`, `find` (returns live SAM boolean mask), `measure` (single-view or active head+wrist ray triangulation), `to_world`, `to_pixel` (plus `triangulate`, `align_2d`).
+  - State & Memory (5): `task`, `state`, `things` (ephemeral scene-memory registry), `image` (raw RGB `np.ndarray`), `camera` (calibrated `K` & live FK `T_cam_to_world`).
+- **Decluttered Tool Surface (`core/agent_loop.py`)**:
+  - Simplified top-level tool schema from 12 overlapping tools down to 4 clean RUA tools (`run_python`, `observe`, `inspect_demo_test_time`, `finish_episode`) with a concise, 100% task-agnostic System Prompt.
+- **Verification**: All 13 offline unit test suites + `tests/test_compliance.py` (`0 violations` across 55 RoboDojo task names) passed.
