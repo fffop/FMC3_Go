@@ -397,6 +397,8 @@ class RobotCellProxy:
         """Moves `arm` TCP to target world grasp-point pose (or checks IK reachability when `dry_run=True`)."""
         if arm not in ARMS:
             raise ValueError(f"Invalid arm: {arm!r}")
+        if yaw_deg is not None:
+            yaw_deg = ((float(yaw_deg) + 180.0) % 360.0) - 180.0
         if dry_run:
             cur = self.tcp_pose(arm)
             gp = GraspPose(

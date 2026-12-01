@@ -190,7 +190,7 @@ class VLMClientConfig:
     api_key_env: str = "GEMINI_API_KEY"
     temperature: float = 0.2
     top_p: float = 0.95
-    max_tokens: int = 4096
+    max_tokens: int = 16384
     reasoning_effort: str | None = "medium"
     timeout_s: float = 120.0
     keep_last_image_turns: int = 1
