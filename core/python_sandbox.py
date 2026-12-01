@@ -443,6 +443,48 @@ class RobotCellProxy:
             arm=arm, x=x, y=y, z=z, pitch_deg=pitch_deg, roll_deg=roll_deg, yaw_deg=yaw_deg,
             gripper=gripper, mode=eff_mode, speed=speed,
         )
+        # Pure-kinematics IK resilience (100% task-agnostic):
+        # 1. If auto-cartesian hit a mid-path 6-DoF singularity, fall back to joint-space planning.
+        if rep.get("status") == "ik_failed" and mode == "auto" and eff_mode == "cartesian":
+            rep = self.move_to(
+                arm=arm, x=x, y=y, z=z, pitch_deg=pitch_deg, roll_deg=roll_deg, yaw_deg=yaw_deg,
+                gripper=gripper, mode="joint", speed=speed,
+            )
+        # 2. If an elevated hover pose exceeds the upper 6-DoF IK envelope, search 2-6cm lower Z
+        #    (and 180-deg jaw symmetry when empty) via 1ms solve_ik.
+        if rep.get("status") == "ik_failed" and z is not None and float(z) > self._geom.table_z_w + 0.08:
+            cur_p = self.tcp_pose(arm)
+            tx = cur_p["x"] if x is None else float(x)
+            ty = cur_p["y"] if y is None else float(y)
+            tp = cur_p["pitch_deg"] if pitch_deg is None else float(pitch_deg)
+            tr = cur_p["roll_deg"] if roll_deg is None else float(roll_deg)
+            tyaw = cur_p["yaw_deg"] if yaw_deg is None else float(yaw_deg)
+            cur_q = np.asarray(self._obs["state"][f"{arm}_arm_joint_state"], dtype=np.float64).reshape(-1)
+            yaw_cands = [tyaw, ((tyaw + 180.0 + 180.0) % 360.0) - 180.0] if not self.is_holding(arm) else [tyaw]
+            z_floor = self._geom.table_z_w + 0.06
+            found_alt: tuple[float, float] | None = None
+            for dz in (0.0, -0.02, -0.04, -0.06):
+                zc = max(z_floor, float(z) + dz)
+                for yc in yaw_cands:
+                    if dz == 0.0 and yc == tyaw:
+                        continue
+                    gp = GraspPose(x=tx, y=ty, z=zc, pitch_deg=tp, roll_deg=tr, yaw_deg=yc)
+                    ok_b, _ = validate_grasp_pose(arm, gp, geom=self._geom)
+                    if not ok_b:
+                        continue
+                    if self._executor.planner.solve_ik(arm, cur_q, grasp_pose_to_flange_pose7(gp, geom=self._geom)) is not None:
+                        found_alt = (zc, yc)
+                        break
+                if found_alt is not None:
+                    break
+            if found_alt is not None:
+                zc, yc = found_alt
+                rep = self.move_to(
+                    arm=arm, x=x, y=y, z=zc, pitch_deg=pitch_deg, roll_deg=roll_deg, yaw_deg=yc,
+                    gripper=gripper, mode="joint", speed=speed,
+                )
+                if rep.get("status") == "reached":
+                    print(f"[goto {arm}] IK-adjusted z={float(z):.3f}->{zc:.3f}, yaw={tyaw:.0f}->{yc:.0f}")
         if rep.get("status") not in ("reached", None):
             print(f"[goto {arm} -> {rep.get('status')}] {rep.get('reason', '')}")
         return rep
