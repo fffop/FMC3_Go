@@ -420,6 +420,24 @@ class RobotCellProxy:
                 "reachable": sol is not None,
                 "reason": "ok" if sol is not None else "IK unreachable",
             }
+        # Auto idle-arm retract: if the other arm is empty and physically obstructing the target XY,
+        # smoothly tuck it back to home first to prevent bimanual interference & camera occlusion.
+        other = "right" if arm == "left" else "left"
+        if (
+            other in self._home_joints
+            and f"{other}_ee_pose" in self._obs.get("state", {})
+            and not self.is_holding(other)
+        ):
+            cur_arm = self.tcp_pose(arm)
+            tx = cur_arm["x"] if x is None else float(x)
+            ty = cur_arm["y"] if y is None else float(y)
+            cur_other = self.tcp_pose(other)
+            if math.hypot(tx - cur_other["x"], ty - cur_other["y"]) < self._geom.bimanual_retract_clearance_m:
+                # Only retract if other arm is not already near home
+                cur_oq = np.asarray(self._obs["state"][f"{other}_arm_joint_state"], dtype=np.float64).reshape(-1)
+                if float(np.max(np.abs(cur_oq - self._home_joints[other]))) > 0.15:
+                    self.return_home(arm=other, open_grippers=True)
+
         eff_mode = "cartesian" if (mode == "auto" and self.is_holding(arm)) else ("joint" if mode == "auto" else mode)
         rep = self.move_to(
             arm=arm, x=x, y=y, z=z, pitch_deg=pitch_deg, roll_deg=roll_deg, yaw_deg=yaw_deg,

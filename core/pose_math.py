@@ -46,6 +46,7 @@ class EmbodimentGeometry:
     min_world_z_m: float = 0.68
     max_world_z_m: float = 1.50
     min_bimanual_tcp_clearance_m: float = 0.04
+    bimanual_retract_clearance_m: float = 0.16
     # Single source of truth for tabletop height & perception workspace ROI
     table_z_w: float = 0.765
     workspace_x_bounds: tuple[float, float] = (-0.65, 0.65)
