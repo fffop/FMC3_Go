@@ -43,43 +43,126 @@ def calibrate_mono_depth_to_table(
     depth_map: np.ndarray,
     calib: CameraCalibration,
     table_z_w: float = 0.765,
+    valid_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Aligns monocular metric depth scale using background tabletop rays (pure RGB + camera pose).
+    """Aligns monocular metric depth to the tabletop plane via RANSAC affine fit (pure RGB + camera pose).
 
-    Metric monocular models (e.g. Depth-Anything-V2-Metric-Indoor) predict depth up to a
-    global multiplicative scale factor `d_cal = scale * d_pred`. Because foreground objects
-    on the table are closer than the tabletop (`d_pred` smaller -> `d_geom / d_pred` larger),
-    taking the 35th percentile of `d_geom / d_pred` across the tabletop grid robustly locks
-    onto the unobstructed tabletop plane without any simulator depth.
+    Fits `d_cal = a * d_pred + b` against exact pinhole ray-plane intersections with `z_w = table_z_w`
+    over the full image (no hardcoded pixel crops or percentile hacks). Dominant tabletop pixels form
+    the largest RANSAC consensus set, automatically rejecting foreground objects, robot arms, and
+    background walls/floor as outliers. Optional `valid_mask` (e.g. upward surface normals) further
+    focuses candidate sampling on horizontal surfaces.
     """
-    H, W = depth_map.shape[:2]
-    us = np.linspace(0.15 * (W - 1), 0.85 * (W - 1), 16)
-    vs = np.linspace(0.22 * (H - 1), 0.75 * (H - 1), 12)
-    R_w2c = calib.T_cam_to_world[:3, :3].T
-    t_c = calib.T_cam_to_world[:3, 3]
+    d_in = np.asarray(depth_map, dtype=np.float64)
+    H, W = d_in.shape[:2]
+    stride = max(1, min(H, W) // 48)
+    vs_1d = np.arange(0, H, stride, dtype=np.int64)
+    us_1d = np.arange(0, W, stride, dtype=np.int64)
+    uu, vv = np.meshgrid(us_1d, vs_1d)
+    u_flat = uu.reshape(-1).astype(np.float64)
+    v_flat = vv.reshape(-1).astype(np.float64)
+    d_pred_all = d_in[vv.reshape(-1), uu.reshape(-1)]
 
-    ratios: list[float] = []
-    for v in vs:
-        vi = int(round(v))
-        for u in us:
-            ui = int(round(u))
-            d_pred = float(depth_map[vi, ui])
-            if not np.isfinite(d_pred) or d_pred <= 1e-3 or d_pred > 50.0:
-                continue
-            p_w = ray_plane_intersect_world(float(u), float(v), calib, plane_z_w=table_z_w)
-            if p_w is None:
-                continue
-            p_cam = R_w2c @ (p_w - t_c)
-            d_geom = float(-p_cam[2]) if calib.convention == "usd" else float(p_cam[2])
-            if 0.1 < d_geom < 3.0:
-                ratios.append(d_geom / d_pred)
+    K = np.asarray(calib.K, dtype=np.float64).reshape(3, 3)
+    fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+    T_c2w = np.asarray(calib.T_cam_to_world, dtype=np.float64).reshape(4, 4)
+    R_c2w = T_c2w[:3, :3]
+    t_c = T_c2w[:3, 3]
+    if calib.convention == "usd":
+        R_c2w_cv = R_c2w @ np.diag([1.0, -1.0, -1.0])
+    else:
+        R_c2w_cv = R_c2w
 
-    if len(ratios) < 12:
+    # OpenCV camera rays [ (u-cx)/fx, (v-cy)/fy, 1.0 ] -> ray parameter t equals OpenCV depth z_geom
+    dir_cv = np.stack([(u_flat - cx) / fx, (v_flat - cy) / fy, np.ones_like(u_flat)], axis=-1)
+    dir_w_z = dir_cv @ R_c2w_cv[2, :]
+    dz_plane = float(table_z_w) - float(t_c[2])
+
+    valid_ray = np.abs(dir_w_z) > 1e-6
+    d_geom_all = np.full_like(d_pred_all, np.nan, dtype=np.float64)
+    d_geom_all[valid_ray] = dz_plane / dir_w_z[valid_ray]
+
+    base_ok = (
+        np.isfinite(d_pred_all)
+        & (d_pred_all > 0.05)
+        & (d_pred_all < 50.0)
+        & np.isfinite(d_geom_all)
+        & (d_geom_all > 0.10)
+        & (d_geom_all < 3.0)
+    )
+    ok = base_ok
+    if valid_mask is not None and valid_mask.shape[:2] == (H, W):
+        mask_ok = base_ok & np.asarray(valid_mask, dtype=bool)[vv.reshape(-1), uu.reshape(-1)]
+        if int(np.count_nonzero(mask_ok)) >= 20:
+            ok = mask_ok
+
+    d_p = d_pred_all[ok]
+    d_g = d_geom_all[ok]
+    n_pts = int(d_p.size)
+    if n_pts < 12:
         return depth_map
-    # Use the 20th percentile of d_geom/d_pred to stay locked onto the unobstructed
-    # background tabletop even when foreground robot arms occupy a large part of the frame.
-    scale = float(np.clip(np.percentile(ratios, 20), 0.05, 5.0))
-    return np.clip(depth_map * scale, 0.05, 5.0).astype(np.float32)
+
+    # Deterministic RANSAC for affine model d_g = a * d_p + b (with 1-DOF scale fallback)
+    rng = np.random.default_rng(0)
+    inlier_thresh = 0.012
+    best_inliers = np.zeros(n_pts, dtype=bool)
+    best_count = -1
+    best_med_err = float("inf")
+
+    # 1) 2-point affine hypotheses
+    n_iters = min(250, max(60, n_pts))
+    idx_i = rng.integers(0, n_pts, size=n_iters)
+    idx_j = rng.integers(0, n_pts, size=n_iters)
+    for i, j in zip(idx_i, idx_j):
+        if i == j:
+            continue
+        dp_diff = float(d_p[j] - d_p[i])
+        if abs(dp_diff) < 0.03:
+            continue
+        a_cand = float(d_g[j] - d_g[i]) / dp_diff
+        b_cand = float(d_g[i]) - a_cand * float(d_p[i])
+        if not (0.05 <= a_cand <= 5.0 and -0.5 <= b_cand <= 0.5):
+            continue
+        err = np.abs(a_cand * d_p + b_cand - d_g)
+        inl = err < inlier_thresh
+        cnt = int(np.count_nonzero(inl))
+        if cnt > best_count or (cnt == best_count and cnt > 0 and float(np.median(err[inl])) < best_med_err):
+            best_count = cnt
+            best_inliers = inl
+            best_med_err = float(np.median(err[inl])) if cnt > 0 else float("inf")
+
+    # 2) Pure-scale 1-point hypotheses (handles near-constant-depth top-down views)
+    idx_s = rng.integers(0, n_pts, size=min(80, n_pts))
+    for i in idx_s:
+        a_cand = float(d_g[i] / d_p[i])
+        if not (0.05 <= a_cand <= 5.0):
+            continue
+        err = np.abs(a_cand * d_p - d_g)
+        inl = err < inlier_thresh
+        cnt = int(np.count_nonzero(inl))
+        if cnt > best_count or (cnt == best_count and cnt > 0 and float(np.median(err[inl])) < best_med_err):
+            best_count = cnt
+            best_inliers = inl
+            best_med_err = float(np.median(err[inl])) if cnt > 0 else float("inf")
+
+    if best_count < max(10, int(0.05 * n_pts)):
+        return depth_map
+
+    # Least-squares refit on RANSAC inliers
+    dp_in = d_p[best_inliers]
+    dg_in = d_g[best_inliers]
+    if float(np.ptp(dp_in)) > 0.03:
+        a_fit, b_fit = np.polyfit(dp_in, dg_in, 1)
+        a_fit, b_fit = float(a_fit), float(b_fit)
+        if not (0.05 <= a_fit <= 5.0 and -0.5 <= b_fit <= 0.5):
+            a_fit = float(np.clip(np.median(dg_in / dp_in), 0.05, 5.0))
+            b_fit = 0.0
+    else:
+        a_fit = float(np.clip(np.median(dg_in / dp_in), 0.05, 5.0))
+        b_fit = 0.0
+
+    d_cal = np.where(np.isfinite(d_in), np.clip(a_fit * d_in + b_fit, 0.05, 5.0), np.nan)
+    return d_cal.astype(np.float32)
 
 
 class MonoDepthEstimator:

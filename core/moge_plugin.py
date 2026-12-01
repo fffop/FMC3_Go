@@ -64,35 +64,42 @@ def points_cv_to_world(
     H, W = pts.shape[:2]
     z_cv = pts[:, :, 2]
 
-    scale = 1.0
-    if calibrate_table_scale:
-        z_cal = calibrate_mono_depth_to_table(z_cv, calib, table_z_w=table_z_w)
-        valid = np.isfinite(z_cv) & (z_cv > 0.05) & (z_cv < 5.0) & np.isfinite(z_cal) & (z_cal > 0.05)
-        if int(np.count_nonzero(valid)) >= 50:
-            s_est = float(np.median(z_cal[valid] / z_cv[valid]))
-            if np.isfinite(s_est) and 0.25 <= s_est <= 4.0:
-                scale = s_est
-
-    # Unproject scaled z_cv strictly through exact calib.K so reprojection error is identically 0 px
-    K = np.asarray(calib.K, dtype=np.float64).reshape(3, 3)
-    fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
-    us, vs = np.meshgrid(np.arange(W, dtype=np.float64), np.arange(H, dtype=np.float64))
-    z_m = np.clip(z_cv * scale, 0.02, 5.0)
-    x_m = (us - cx) / fx * z_m
-    y_m = (vs - cy) / fy * z_m
-    p_cv = np.stack([x_m, y_m, z_m], axis=-1)
-
     T_c2w = np.asarray(calib.T_cam_to_world, dtype=np.float64).reshape(4, 4)
     R_c2w_cv = T_c2w[:3, :3] @ _USD_TO_CV_R if calib.convention == "usd" else T_c2w[:3, :3]
-    pts_w = (p_cv.reshape(-1, 3) @ R_c2w_cv.T + T_c2w[:3, 3]).reshape(H, W, 3).astype(np.float32)
 
     nrm_w: np.ndarray | None = None
+    up_mask: np.ndarray | None = None
     if normals_cv is not None:
         n_arr = np.asarray(normals_cv, dtype=np.float64).reshape(-1, 3)
         n_rot = n_arr @ R_c2w_cv.T
         norms = np.linalg.norm(n_rot, axis=1, keepdims=True)
         n_rot = np.divide(n_rot, np.maximum(norms, 1e-9))
         nrm_w = n_rot.reshape(H, W, 3).astype(np.float32)
+        up_mask = np.isfinite(nrm_w[:, :, 2]) & (nrm_w[:, :, 2] > 0.88)
+
+    scale = 1.0
+    z_use = z_cv
+    if calibrate_table_scale:
+        z_cal = calibrate_mono_depth_to_table(
+            z_cv, calib, table_z_w=table_z_w, valid_mask=up_mask
+        ).astype(np.float64)
+        valid = np.isfinite(z_cv) & (z_cv > 0.05) & (z_cv < 5.0) & np.isfinite(z_cal) & (z_cal > 0.05)
+        if int(np.count_nonzero(valid)) >= 50:
+            s_est = float(np.median(z_cal[valid] / z_cv[valid]))
+            if np.isfinite(s_est) and 0.25 <= s_est <= 4.0:
+                scale = s_est
+                z_use = z_cal
+
+    # Unproject aligned depth strictly through exact calib.K so reprojection error is identically 0 px
+    K = np.asarray(calib.K, dtype=np.float64).reshape(3, 3)
+    fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+    us, vs = np.meshgrid(np.arange(W, dtype=np.float64), np.arange(H, dtype=np.float64))
+    z_m = np.clip(z_use, 0.02, 5.0)
+    x_m = (us - cx) / fx * z_m
+    y_m = (vs - cy) / fy * z_m
+    p_cv = np.stack([x_m, y_m, z_m], axis=-1)
+
+    pts_w = (p_cv.reshape(-1, 3) @ R_c2w_cv.T + T_c2w[:3, 3]).reshape(H, W, 3).astype(np.float32)
 
     return pts_w, nrm_w, scale
 

@@ -74,7 +74,50 @@ def test_vision_toolkit_moge2_antipodal_with_native_normals() -> None:
     assert res.antipodal_score is not None and res.antipodal_score > 0.85, res
 
 
+def test_ransac_affine_tabletop_calibration_eliminates_bias_and_outliers() -> None:
+    """RANSAC affine calibration recovers exact table_z_w (<2mm) despite scale+shift bias, clutter & walls."""
+    calibs = build_arx_x5_calibrations({})
+    head = calibs["cam_head"]
+    H, W = head.height, head.width
+    table_z = 0.765
+
+    # Exact geometric tabletop depth in OpenCV frame across the full image
+    K = np.asarray(head.K, dtype=np.float64).reshape(3, 3)
+    fx, fy, cx, cy = float(K[0, 0]), float(K[1, 1]), float(K[0, 2]), float(K[1, 2])
+    T_c2w = np.asarray(head.T_cam_to_world, dtype=np.float64).reshape(4, 4)
+    R_c2w_cv = T_c2w[:3, :3] @ np.diag([1.0, -1.0, -1.0])
+    t_c = T_c2w[:3, 3]
+    us, vs = np.meshgrid(np.arange(W, dtype=np.float64), np.arange(H, dtype=np.float64))
+    dir_cv = np.stack([(us - cx) / fx, (vs - cy) / fy, np.ones_like(us)], axis=-1)
+    dir_w_z = dir_cv @ R_c2w_cv[2, :]
+    d_true = np.clip((table_z - t_c[2]) / np.where(np.abs(dir_w_z) > 1e-6, dir_w_z, -1e-6), 0.2, 4.0)
+
+    # Inject systematic affine depth bias (scale=0.93, shift=+0.04m)
+    d_pred = (d_true - 0.04) / 0.93
+    # Inject background wall/floor outliers (top 18% of image, much farther than table)
+    d_pred[: int(0.18 * H), :] += 0.45
+    # Inject foreground robot arm & object outliers (closer than table by 12-25cm)
+    d_pred[int(0.55 * H) :, : int(0.30 * W)] -= 0.18
+    d_pred[int(0.35 * H) : int(0.55 * H), int(0.40 * W) : int(0.60 * W)] -= 0.10
+
+    # World upward normal rotated into OpenCV frame for tabletop; tilted for wall/arm
+    n_up_cv = R_c2w_cv.T @ np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    n_wall_cv = R_c2w_cv.T @ np.array([0.0, -1.0, 0.0], dtype=np.float64)
+    nrm_cv = np.broadcast_to(n_up_cv, (H, W, 3)).copy()
+    nrm_cv[: int(0.18 * H), :] = n_wall_cv
+
+    pts_cv = np.zeros((H, W, 3), dtype=np.float64)
+    pts_cv[:, :, 2] = d_pred
+    pts_w, _, _ = points_cv_to_world(pts_cv, head, normals_cv=nrm_cv, table_z_w=table_z, calibrate_table_scale=True)
+
+    # Check unobstructed tabletop patch recovers table_z within < 2mm everywhere
+    table_patch_z = pts_w[int(0.25 * H) : int(0.33 * H), int(0.20 * W) : int(0.80 * W), 2]
+    max_err = float(np.max(np.abs(table_patch_z - table_z)))
+    assert max_err < 0.002, f"Expected <2mm tabletop Z error after RANSAC affine fit, got {max_err:.4f}m"
+
+
 if __name__ == "__main__":
     test_points_cv_to_world_zero_pixel_reprojection_and_normals()
     test_vision_toolkit_moge2_antipodal_with_native_normals()
-    print("[PASS] test_moge_plugin: all 2 test groups passed!")
+    test_ransac_affine_tabletop_calibration_eliminates_bias_and_outliers()
+    print("[PASS] test_moge_plugin: all 3 test groups passed!")
