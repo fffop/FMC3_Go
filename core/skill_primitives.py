@@ -794,7 +794,8 @@ class ManipulationSkills:
         refinement), and solves closed-form N-view least-squares 3D intersection.
         """
         if arm not in ("left", "right"):
-            return {"ok": False, "status": "invalid_arm", "reason": f"Invalid arm: {arm!r}"}, obs
+            msg = f"Invalid arm: {arm!r}"
+            return {"ok": False, "status": "invalid_arm", "error": msg, "reason": msg}, obs
 
         get_calibs = calibs_fn or (lambda o: build_arx_x5_calibrations(o))  # type: ignore[arg-type]
         cur_obs = obs
@@ -804,6 +805,7 @@ class ManipulationSkills:
 
         # 1. Head-camera ray & coarse vantage point
         loc = self._locate_coarse(target_query, cur_obs, calibs)
+        loc_d = loc.as_dict() if loc is not None else {}
         head_calib = calibs.get("cam_head")
         if loc.ok and getattr(loc, "point_norm_yx", None) is not None and head_calib is not None:
             u_h, v_h = norm_yx_to_pixel_uv(loc.point_norm_yx, head_calib.width, head_calib.height)
@@ -814,12 +816,14 @@ class ManipulationSkills:
         elif loc.ok and loc.xyz_world is not None:
             x0, y0, z0 = loc.xyz_world
         else:
+            msg = loc.note or "Failed to obtain coarse vantage point"
             return {
                 "ok": False,
                 "status": "locate_failed",
                 "arm": arm,
                 "target": target_query,
-                "reason": loc.note or "Failed to obtain coarse vantage point",
+                "error": msg,
+                "reason": msg,
             }, cur_obs
 
         z_top = float(loc.z_top_w) if (loc.ok and loc.z_top_w is not None) else z0
@@ -849,6 +853,7 @@ class ManipulationSkills:
                 "arm": arm,
                 "target": target_query,
                 "total_env_steps": total_steps,
+                "error": rep.reason,
                 "reason": rep.reason,
             }, cur_obs
 
@@ -876,14 +881,26 @@ class ManipulationSkills:
                         uv_w = (float(np.median(xs)), float(np.median(ys)))
                 rays.append(pixel_to_world_ray(uv_w[0], uv_w[1], wrist_calib))
 
+        # Preserve consistent coarse geometric footprint fields so measure(q) and measure(q, arm=...) share one schema
+        geom_fields: dict[str, Any] = {
+            "z_top_w": round(float(z_top), 4),
+            "bbox_xy_w": loc_d.get("bbox_xy_w"),
+            "extremes_xy_w": loc_d.get("extremes_xy_w"),
+            "recommended_grasp_yaw_deg": loc_d.get("recommended_grasp_yaw_deg"),
+            "minor_width_m": loc_d.get("minor_width_m"),
+        }
+
         tri = triangulate_rays_world(rays, min_parallax_deg=5.0, max_residual_m=0.03)
         if tri.ok and tri.xyz_world is not None:
+            tri_xyz = [round(float(v), 4) for v in tri.xyz_world]
+            geom_fields["z_top_w"] = round(max(float(tri.xyz_world[2]), float(z_top)), 4)
             return {
                 "ok": True,
                 "status": "triangulated",
                 "arm": arm,
                 "target": target_query,
-                "xyz_world": [round(float(v), 4) for v in tri.xyz_world],
+                "xyz_world": tri_xyz,
+                **geom_fields,
                 "rms_residual_m": round(float(tri.rms_residual_m), 5),
                 "max_parallax_deg": round(float(tri.max_parallax_deg), 2),
                 "num_views": tri.num_views,
@@ -892,13 +909,18 @@ class ManipulationSkills:
                 "reason": "ok",
             }, cur_obs
 
-        return {
-            "ok": bool(loc.ok),
+        fallback_ok = bool(loc.ok) or (approx_xyz is not None and len(approx_xyz) == 3)
+        out_fb: dict[str, Any] = {
+            "ok": fallback_ok,
             "status": "coarse_fallback",
             "arm": arm,
             "target": target_query,
             "xyz_world": [round(float(v), 4) for v in (x0, y0, z0)],
+            **geom_fields,
             "triangulation_note": tri.note,
             "total_env_steps": total_steps,
             "reason": f"triangulation fallback ({tri.note})",
-        }, cur_obs
+        }
+        if not fallback_ok:
+            out_fb["error"] = out_fb["reason"]
+        return out_fb, cur_obs

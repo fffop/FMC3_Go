@@ -62,23 +62,25 @@ FROZEN_SYSTEM_PROMPT = """You are a general-purpose bimanual robot coding agent 
 
 ## Minimal Orthogonal Robot API (inside `run_python`, with persistent `np`, `math`, `memory`, `robot`)
 - **Motion (4)**:
-  - `robot.goto(arm, x=None, y=None, z=None, pitch_deg=None, roll_deg=None, yaw_deg=None, gripper=None, mode="auto", speed="normal", dry_run=False)` -> `{status, completed_keyposes, final_grasp_poses, gripper_contact, reason}` (`mode="auto"` locks orientation in Cartesian while holding & falls back on IK; `dry_run=True` returns `{ok, reachable, reason}` in 1ms with 0 steps).
-  - `robot.gripper(arm, width, dwell_steps=8)` -> `{ok, width, holding, contact, total_env_steps}` (`1.0`=open, `0.0`=closed).
-  - `robot.home(arm="both", open_grippers=True)` -> `{ok, status, total_env_steps}` (exact joint-space return to episode-start pose).
+  - `robot.goto(arm, x=None, y=None, z=None, pitch_deg=None, roll_deg=None, yaw_deg=None, gripper=None, mode="auto", speed="normal", dry_run=False, check=True)` -> `{ok, status, completed_keyposes, final_grasp_poses, gripper_contact, reason}`:
+    - **Fail-fast by default (`check=True`)**: raises `RuntimeError` immediately if motion fails (`ik_failed`, `bounds_rejected`, `bimanual_collision_rejected`, `stalled`) so subsequent lines (like `robot.gripper(arm, 1.0)`) never run after a failed move. Pass `dry_run=True` (1ms, 0 steps -> `{ok, reachable, status, reason}`) to probe reachability first, or `check=False` to inspect `{ok, status, reason}` without raising.
+    - `mode="auto"` auto-transits overhead before descending to low tabletop poses, locks orientation in Cartesian while holding, and falls back on IK singularities.
+  - `robot.gripper(arm, width, dwell_steps=8, check=True)` -> `{ok, status, width, holding, contact, total_env_steps, reason}` (`1.0`=open, `0.0`=closed; check `res["holding"]` to confirm an object is clamped).
+  - `robot.home(arm="both", open_grippers=True)` -> `{ok, status, arm, total_env_steps}` (exact joint-space return to episode-start pose).
   - `robot.wait(steps=5)` -> `{ok, total_env_steps}` (holds current joints to let physics settle).
 - **Perception (5)**:
-  - `robot.look(view="all", label="")` -> attaches fresh RGB frame(s) for visual inspection after this cell.
-  - `robot.find(query, view="cam_head")` -> `{ok, point_uv: [u,v], bbox_uv: [u0,v0,u1,v1], area_px, mask (bool HxW)}`.
-  - `robot.measure(query, arm=None, plane_z_w=None, approx_xyz=None)` -> `{ok, xyz_world: [x,y,z], z_top_w, bbox_xy_w: [xmin,ymin,xmax,ymax], extremes_xy_w: {min_x,max_x,min_y,max_y}, recommended_grasp_yaw_deg, minor_width_m}`; pass `arm="left"|"right"` for **active head+wrist ray triangulation** (~1–2mm 3D accuracy, immune to monocular depth bias).
+  - `robot.look(view="all", label="")` -> `{ok, captured}` (attaches fresh RGB frame(s) for visual inspection after this cell).
+  - `robot.find(query, view="cam_head")` -> `{ok, query, view, point_uv: [u,v], bbox_uv: [u0,v0,u1,v1], area_px, mask (bool HxW)}`.
+  - `robot.measure(query, arm=None, plane_z_w=None, approx_xyz=None)` -> `{ok, xyz_world: [x,y,z], z_top_w, bbox_xy_w: [xmin,ymin,xmax,ymax], extremes_xy_w: {min_x,max_x,min_y,max_y}, recommended_grasp_yaw_deg, minor_width_m}` (same core keys whether `arm` is `None` or `"left"|"right"`; pass `arm="left"|"right"` for **active head+wrist ray triangulation** ~1–2mm 3D accuracy, also returning `rms_residual_m, max_parallax_deg, num_views`).
   - `robot.to_world(view, u, v, plane_z_w=None)` -> `{ray_origin: [x,y,z], ray_dir: [dx,dy,dz], plane_xyz: [x,y,z]}`.
   - `robot.to_pixel(view, xyz_w)` -> `[u, v]` or `None`.
-  - Also available: `robot.triangulate(rays)` -> `{ok, xyz_world, rms_residual_m, max_parallax_deg}` and `robot.align_2d(source_query, target_query)` -> `{ok, dx_m, dy_m, dtheta_deg, current_iou, aligned_iou, source_xy_w, target_xy_w, lever_arm_xy_w, target_from_cache}`.
+  - Also available: `robot.triangulate(rays)` (accepts `(origin, dir)` pairs or `to_world(...)` dicts -> `{ok, xyz_world, rms_residual_m, max_parallax_deg}`) and `robot.align_2d(source_query, target_query)` -> `{ok, dx_m, dy_m, dtheta_deg, current_iou, aligned_iou, source_xy_w, target_xy_w, lever_arm_xy_w, target_from_cache}`.
 - **State & Memory (5)**:
   - `robot.task()` -> official task instruction string.
-  - `robot.state()` -> `{done, table_z_w, workspace_z_bounds, left: {x,y,z,pitch_deg,roll_deg,yaw_deg,gripper,holding}, right: {...}}`.
-  - `robot.things(name=None, value=None)` -> ephemeral per-episode scene memory (synced with `memory`).
+  - `robot.state()` -> `{done, table_z_w, workspace_x_bounds, workspace_y_bounds, workspace_z_bounds, left: {x,y,z,pitch_deg,roll_deg,yaw_deg,gripper,holding,robot_xyz}, right: {...}}`.
+  - `robot.things(name=None, value=...)` -> ephemeral per-episode scene memory (synced with dict `memory` / `memory.kv`).
   - `robot.image(view="cam_head")` -> raw `(H, W, 3)` uint8 RGB `np.ndarray`.
-  - `robot.camera(view="cam_head")` -> `{width, height, convention, K (3x3), T_cam_to_world (4x4)}`.
+  - `robot.camera(view="cam_head")` -> `{view, width, height, convention, K (3x3), T_cam_to_world (4x4)}`.
 
 ## General Operating Principles
 0. **Visual Demo Reference**: If `inspect_demo_test_time` is available in your tools, call it on Turn 1 to inspect the official visual keyframes (contact style, arm usage, manipulation sequence) before executing your first motion.

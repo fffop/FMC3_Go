@@ -62,6 +62,15 @@ _FORBIDDEN_CALLS = frozenset({
 })
 _MAX_STDOUT_CHARS = 4000
 _MAX_MOTION_CALLS_PER_CELL = 80
+_UNSET = object()
+
+
+class _MemoryDict(dict):
+    """Dict-compatible per-episode scratchpad that also supports `memory.kv[...]`."""
+
+    @property
+    def kv(self) -> "_MemoryDict":
+        return self
 
 
 def _validate_ast(code: str) -> str | None:
@@ -253,7 +262,7 @@ class RobotCellProxy:
         return self._instruction
 
     # [State 2/5] state() — already defined below; [State 3/5] things()
-    def things(self, name: str | None = None, value: Any = None) -> Any:
+    def things(self, name: str | None = None, value: Any = _UNSET) -> Any:
         """Ephemeral per-episode scene-memory registry (cleared on reset).
 
         - `robot.things()` -> dict of all stored static landmarks / objects.
@@ -262,7 +271,7 @@ class RobotCellProxy:
         """
         if name is None:
             return dict(self._memory._kv)
-        if value is None:
+        if value is _UNSET:
             return self._memory._kv.get(str(name))
         self._memory._kv[str(name)] = value
         return value
@@ -300,11 +309,15 @@ class RobotCellProxy:
 
         Returns pixel center `(u, v)`, 2D bbox, mask area, and the boolean `(H, W)` `mask` array.
         """
-        img = self._obs.get("vision", {}).get(view, {}).get("color")
+        vision = self._obs.get("vision", {})
+        img = vision.get(view, {}).get("color")
         if img is None:
-            return {"ok": False, "note": f"Camera {view!r} unavailable"}
+            avail = [k for k, v in vision.items() if isinstance(v, Mapping) and v.get("color") is not None]
+            msg = f"Camera {view!r} unavailable (available: {avail})"
+            return {"ok": False, "query": query, "view": view, "error": msg, "note": msg}
         if self._vision.vlm_point_fn is None:
-            return {"ok": False, "note": "vlm_point_fn unavailable"}
+            msg = "vlm_point_fn unavailable"
+            return {"ok": False, "query": query, "view": view, "error": msg, "note": msg}
         H, W = img.shape[:2]
         vis = annotate_grid_rgb(img)
         prompt = (
@@ -314,7 +327,8 @@ class RobotCellProxy:
         )
         pt = parse_norm_point_json(self._vision.vlm_point_fn(vis, prompt))
         if pt is None:
-            return {"ok": False, "query": query, "view": view, "note": "target not visible"}
+            msg = "target not visible"
+            return {"ok": False, "query": query, "view": view, "error": msg, "note": msg}
         u, v = norm_yx_to_pixel_uv(pt, W, H)
         mask_arr: np.ndarray | None = None
         bbox_uv: list[float] | None = None
@@ -343,17 +357,38 @@ class RobotCellProxy:
         query: str,
         arm: str | None = None,
         plane_z_w: float | None = None,
-        approx_xyz: list[float] | None = None,
+        approx_xyz: Any = None,
     ) -> dict[str, Any]:
         """Measures 3D world pose, height, and 2D footprint of `query`.
 
         - If `arm` is omitted: single-view MoGe-2 / SAM 3D measurement (0 env steps).
         - If `arm` is 'left' or 'right': active calibrated head + wrist ray triangulation
-          (millimeter accuracy, immune to monocular depth scale bias).
+          (millimeter accuracy, immune to monocular depth scale bias), preserving the same
+          core geometry keys (`xyz_world`, `z_top_w`, `bbox_xy_w`, `extremes_xy_w`,
+          `recommended_grasp_yaw_deg`, `minor_width_m`).
         """
+        if arm is not None and arm not in ARMS:
+            raise ValueError(f"Invalid arm: {arm!r} (expected None, 'left', or 'right')")
+        norm_approx: list[float] | None = None
+        if approx_xyz is not None:
+            arr = np.asarray(approx_xyz, dtype=np.float64).reshape(-1)
+            if arr.size != 3:
+                raise ValueError(f"approx_xyz must have 3 elements, got {arr.size}")
+            norm_approx = [float(v) for v in arr]
         if arm in ARMS:
-            return self.active_measure(arm=arm, target_query=query, approx_xyz=approx_xyz)
-        return self.locate(query=query, plane_z_w=plane_z_w)
+            res = self.active_measure(arm=arm, target_query=query, approx_xyz=norm_approx)
+        else:
+            res = self.locate(query=query, plane_z_w=plane_z_w)
+            if res.get("ok"):
+                # Ensure consistent core keys exist (None if unavailable)
+                res.setdefault("z_top_w", res["xyz_world"][2] if res.get("xyz_world") else None)
+                res.setdefault("bbox_xy_w", None)
+                res.setdefault("extremes_xy_w", None)
+                res.setdefault("recommended_grasp_yaw_deg", None)
+                res.setdefault("minor_width_m", None)
+            elif "error" not in res:
+                res["error"] = res.get("note") or res.get("reason") or "measure failed"
+        return res
 
     # [Perception 4/5] to_world(view, u, v, plane_z_w=None)
     def to_world(self, view: str, u: float, v: float, plane_z_w: float | None = None) -> dict[str, Any]:
@@ -379,7 +414,7 @@ class RobotCellProxy:
         uv = project_world_to_pixel(np.asarray(xyz_w, dtype=np.float64).reshape(3), calibs[view])
         return [round(float(uv[0]), 1), round(float(uv[1]), 1)] if uv is not None else None
 
-    # [Motion 1/4] goto(arm, ..., dry_run=False)
+    # [Motion 1/4] goto(arm, ..., dry_run=False, check=True)
     def goto(
         self,
         arm: str,
@@ -393,12 +428,24 @@ class RobotCellProxy:
         mode: str = "auto",
         speed: str = "normal",
         dry_run: bool = False,
+        check: bool = True,
     ) -> dict[str, Any]:
-        """Moves `arm` TCP to target world grasp-point pose (or checks IK reachability when `dry_run=True`)."""
+        """Moves `arm` TCP to target world grasp-point pose (or checks IK reachability when `dry_run=True`).
+
+        When `check=True` (default) and `dry_run=False`, raises `RuntimeError` immediately if motion
+        fails (`ik_failed`, `bounds_rejected`, `bimanual_collision_rejected`, `stalled`) so subsequent
+        lines like `robot.gripper(arm, 1.0)` never execute after a failed move.
+        """
         if arm not in ARMS:
-            raise ValueError(f"Invalid arm: {arm!r}")
+            raise ValueError(f"Invalid arm: {arm!r} (expected 'left' or 'right')")
+        if mode not in ("auto", "joint", "cartesian"):
+            raise ValueError(f"Invalid mode: {mode!r} (expected 'auto', 'joint', or 'cartesian')")
+        if speed not in ("normal", "slow"):
+            raise ValueError(f"Invalid speed: {speed!r} (expected 'normal' or 'slow')")
         if yaw_deg is not None:
             yaw_deg = ((float(yaw_deg) + 180.0) % 360.0) - 180.0
+        if gripper is not None:
+            gripper = max(0.0, min(1.0, float(gripper)))
         if dry_run:
             cur = self.tcp_pose(arm)
             gp = GraspPose(
@@ -411,13 +458,14 @@ class RobotCellProxy:
             )
             ok_b, msg_b = validate_grasp_pose(arm, gp, geom=self._geom)
             if not ok_b:
-                return {"ok": False, "reachable": False, "reason": msg_b}
+                return {"ok": False, "reachable": False, "status": "bounds_rejected", "reason": msg_b}
             cur_q = np.asarray(self._obs["state"][f"{arm}_arm_joint_state"], dtype=np.float64).reshape(-1)
             f7 = grasp_pose_to_flange_pose7(gp, geom=self._geom)
             sol = self._executor.planner.solve_ik(arm, cur_q, f7)
             return {
                 "ok": sol is not None,
                 "reachable": sol is not None,
+                "status": "reachable" if sol is not None else "ik_failed",
                 "reason": "ok" if sol is not None else "IK unreachable",
             }
         # Auto safe-transit (pre-approach): when mode="auto" commands a long horizontal move (>8cm)
@@ -433,14 +481,14 @@ class RobotCellProxy:
                 rep_hi = self.goto(
                     arm=arm, x=tx0, y=ty0, z=z_safe,
                     pitch_deg=pitch_deg, roll_deg=roll_deg, yaw_deg=yaw_deg,
-                    gripper=gripper, mode="auto", speed=speed, dry_run=False,
+                    gripper=gripper, mode="auto", speed=speed, dry_run=False, check=check,
                 )
-                if rep_hi.get("status") != "reached":
+                if not rep_hi.get("ok"):
                     return rep_hi
                 return self.goto(
                     arm=arm, x=tx0, y=ty0, z=tz0,
                     pitch_deg=pitch_deg, roll_deg=roll_deg, yaw_deg=yaw_deg,
-                    gripper=gripper, mode="cartesian", speed="slow", dry_run=False,
+                    gripper=gripper, mode="cartesian", speed="slow", dry_run=False, check=check,
                 )
 
         # Auto idle-arm retract: if the other arm is empty and physically obstructing the target XY,
@@ -508,20 +556,40 @@ class RobotCellProxy:
                 )
                 if rep.get("status") == "reached":
                     print(f"[goto {arm}] IK-adjusted z={float(z):.3f}->{zc:.3f}, yaw={tyaw:.0f}->{yc:.0f}")
-        if rep.get("status") not in ("reached", None):
-            print(f"[goto {arm} -> {rep.get('status')}] {rep.get('reason', '')}")
+        ok_reached = rep.get("status") == "reached"
+        rep["ok"] = ok_reached
+        if not ok_reached:
+            status = rep.get("status", "unknown")
+            reason = rep.get("reason", "")
+            msg = (
+                f"goto({arm}, x={x}, y={y}, z={z}) failed: status={status} ({reason}). "
+                "Check reachability with dry_run=True, adjust z/yaw, or hand off to the other arm."
+            )
+            if check:
+                raise RuntimeError(msg)
+            print(f"[goto {arm} -> {status}] {reason}")
         return rep
 
-    # [Motion 2/4] gripper(arm, width)
-    def gripper(self, arm: str, width: float, dwell_steps: int = 8) -> dict[str, Any]:
+    # [Motion 2/4] gripper(arm, width, dwell_steps=8, check=True)
+    def gripper(self, arm: str, width: float, dwell_steps: int = 8, check: bool = True) -> dict[str, Any]:
         """Sets gripper opening in [0.0 (closed), 1.0 (open)] and reports contact/holding status."""
-        rep = self.set_gripper(arm=arm, width=float(width), dwell_steps=int(dwell_steps))
+        if arm not in ARMS:
+            raise ValueError(f"Invalid arm: {arm!r} (expected 'left' or 'right')")
+        w_clamped = max(0.0, min(1.0, float(width)))
+        rep = self.set_gripper(arm=arm, width=w_clamped, dwell_steps=int(dwell_steps))
+        status = str(rep.get("status", "unknown"))
+        reason = str(rep.get("reason", ""))
+        hard_fail = status not in ("reached", "grasp_missed")
+        if hard_fail and check:
+            raise RuntimeError(f"gripper({arm}, width={w_clamped}) failed: status={status} ({reason})")
         return {
-            "ok": rep.get("status") == "reached",
+            "ok": not hard_fail,
+            "status": status,
             "width": round(self.gripper_width(arm), 3),
             "holding": self.is_holding(arm),
             "contact": (rep.get("gripper_contact") or {}).get(arm, "unknown"),
             "total_env_steps": rep.get("total_env_steps", 0),
+            "reason": reason,
         }
 
     # [Motion 3/4] home(arm)
@@ -603,6 +671,8 @@ class RobotCellProxy:
         out: dict[str, Any] = {
             "done": self.is_done(),
             "table_z_w": self._geom.table_z_w,
+            "workspace_x_bounds": list(self._geom.workspace_x_bounds),
+            "workspace_y_bounds": list(self._geom.workspace_y_bounds),
             "workspace_z_bounds": list(self._geom.workspace_z_bounds),
         }
         for arm in ARMS:
@@ -650,11 +720,14 @@ class RobotCellProxy:
         o, d = pixel_to_world_ray(float(u), float(v), calibs[view])
         return ([float(x) for x in o], [float(x) for x in d])
 
-    def triangulate(self, rays: list[tuple[Any, Any]], min_parallax_deg: float = 3.0) -> dict[str, Any]:
-        np_rays = [
-            (np.asarray(o, dtype=np.float64).reshape(3), np.asarray(d, dtype=np.float64).reshape(3))
-            for o, d in rays
-        ]
+    def triangulate(self, rays: list[Any], min_parallax_deg: float = 3.0) -> dict[str, Any]:
+        np_rays: list[tuple[np.ndarray, np.ndarray]] = []
+        for item in rays:
+            if isinstance(item, Mapping):
+                o, d = item["ray_origin"], item["ray_dir"]
+            else:
+                o, d = item
+            np_rays.append((np.asarray(o, dtype=np.float64).reshape(3), np.asarray(d, dtype=np.float64).reshape(3)))
         return triangulate_rays_world(np_rays, min_parallax_deg=float(min_parallax_deg)).as_dict()
 
     def active_measure(
@@ -704,7 +777,10 @@ class RobotCellProxy:
                 tag = f"{label}:{c}" if label else c
                 self._snapshots.append((tag, np.asarray(img, dtype=np.uint8).copy()))
                 captured.append(tag)
-        return {"ok": bool(captured), "captured": captured}
+        if not captured:
+            avail = [k for k, v in vision.items() if isinstance(v, Mapping) and v.get("color") is not None]
+            return {"ok": False, "captured": [], "error": f"View {view!r} unavailable (available: ['all'] + {avail})"}
+        return {"ok": True, "captured": captured}
 
     # ---- Atomic Motion Primitives ----
     def move_to(
@@ -1041,7 +1117,9 @@ class PythonCellSandbox:
             instruction=self._instruction,
         )
         self._ns["robot"] = proxy
-        # Keep sandbox `memory` dict synced with EpisodeMemory scratchpad
+        # Keep sandbox `memory` dict synced with EpisodeMemory scratchpad (supports both memory[k] and memory.kv[k])
+        if not isinstance(memory._kv, _MemoryDict):
+            memory._kv = _MemoryDict(memory._kv)
         self._ns["memory"] = memory._kv
 
         buf = io.StringIO()

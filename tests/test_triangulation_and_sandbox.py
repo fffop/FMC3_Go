@@ -28,8 +28,10 @@ class _MockPlanner:
     def solve_ik(self, arm: str, q_init: np.ndarray, target_flange_pose7: np.ndarray) -> np.ndarray | None:
         return np.asarray(target_flange_pose7[:6], dtype=np.float64)
 
-    def plan_joint_path(self, arm: str, q_start: np.ndarray, q_goal: np.ndarray) -> np.ndarray:
-        return np.linspace(q_start, q_goal, 4)
+    def plan_joint_path(self, arm: str, q_start: np.ndarray, target_flange7: np.ndarray) -> np.ndarray:
+        q0 = np.asarray(q_start, dtype=np.float64).reshape(-1)
+        q1 = np.asarray(target_flange7, dtype=np.float64).reshape(-1)[: q0.size]
+        return np.linspace(q0, q1, 4)
 
 
 def _make_mock_obs(left_gp: GraspPose, right_gp: GraspPose, lg: float = 1.0, rg: float = 1.0) -> dict:
@@ -187,6 +189,120 @@ def test_python_sandbox_security_and_persistence() -> None:
     print("[PASS] test_python_sandbox_security_and_persistence")
 
 
+class _FailingIKPlanner(_MockPlanner):
+    def solve_ik(self, arm: str, q_init: np.ndarray, target_flange_pose7: np.ndarray) -> np.ndarray | None:
+        return None
+
+    def plan_joint_path(self, arm: str, q_start: np.ndarray, q_goal: np.ndarray) -> np.ndarray | None:
+        return None
+
+
+def test_sdk_contract_and_fail_fast() -> None:
+    """Automated SDK contract test: verifies prompt-to-code parity, fail-fast goto,
+    unified measure schema, memory/memory.kv/things sync, and input validation."""
+    import inspect
+    import re
+    from core.agent_loop import FROZEN_SYSTEM_PROMPT
+    from core.python_sandbox import RobotCellProxy
+
+    # 1. Every `robot.<method>(` referenced in FROZEN_SYSTEM_PROMPT must exist on RobotCellProxy
+    referenced = set(re.findall(r"robot\.([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", FROZEN_SYSTEM_PROMPT))
+    assert len(referenced) >= 14, f"Expected >= 14 documented robot methods, got {referenced}"
+    for name in sorted(referenced):
+        assert hasattr(RobotCellProxy, name), f"Prompt documents robot.{name}() but RobotCellProxy lacks it"
+        assert callable(getattr(RobotCellProxy, name))
+
+    # Verify goto signature includes check and dry_run defaults
+    goto_sig = inspect.signature(RobotCellProxy.goto)
+    assert goto_sig.parameters["dry_run"].default is False
+    assert goto_sig.parameters["check"].default is True
+
+    left_gp = GraspPose(x=-0.15, y=-0.05, z=0.92, pitch_deg=0.0, roll_deg=0.0, yaw_deg=0.0)
+    right_gp = GraspPose(x=0.15, y=-0.05, z=0.92, pitch_deg=0.0, roll_deg=0.0, yaw_deg=0.0)
+    obs = _make_mock_obs(left_gp, right_gp)
+
+    # 2. Fail-fast goto prevents subsequent gripper(1.0) midair drop
+    fail_executor = KeyposeMotionExecutor(_FailingIKPlanner())  # type: ignore[arg-type]
+    vision = VisionToolkit(vlm_point_fn=lambda img, prompt: '{"point": [500, 500]}')
+    servo = EyeInHandVisualServo(fail_executor, vision)
+    skills = ManipulationSkills(fail_executor, vision, servo)
+    mem = EpisodeMemory()
+    sandbox = PythonCellSandbox()
+    sandbox.set_initial_obs(obs, instruction="Contract test")
+
+    r_fail = sandbox.execute_cell(
+        "dropped = False\n"
+        "robot.goto('left', x=0.05, y=0.0, z=0.90, pitch_deg=0, roll_deg=0, yaw_deg=0)\n"
+        "dropped = True\n",
+        fail_executor, vision, skills, mem, obs, lambda a: obs, lambda: False,
+    )
+    assert not r_fail.ok and "RuntimeError" in (r_fail.error or ""), f"Expected fail-fast RuntimeError, got: {r_fail.error}"
+    assert sandbox._ns.get("dropped") is False, "Subsequent line must NOT run after failed goto!"
+
+    # check=False and dry_run=True do NOT raise and include ok=False
+    r_nocheck = sandbox.execute_cell(
+        "res = robot.goto('left', x=0.05, y=0.0, z=0.90, pitch_deg=0, roll_deg=0, yaw_deg=0, check=False)\n"
+        "assert res['ok'] is False and res['status'] == 'ik_failed'\n"
+        "dr = robot.goto('left', x=0.05, y=0.0, z=0.90, pitch_deg=0, roll_deg=0, yaw_deg=0, dry_run=True)\n"
+        "assert dr['ok'] is False and dr['reachable'] is False and dr['status'] == 'ik_failed'\n",
+        fail_executor, vision, skills, mem, obs, lambda a: obs, lambda: False,
+    )
+    assert r_nocheck.ok, f"check=False / dry_run=True failed: {r_nocheck.error}"
+
+    # 3. Full schema check on working planner: state, measure(None vs arm), memory/memory.kv/things,
+    #    triangulate(to_world dicts), gripper, find/look error fields, input validation
+    ok_executor = KeyposeMotionExecutor(_MockPlanner())  # type: ignore[arg-type]
+    ok_servo = EyeInHandVisualServo(ok_executor, vision)
+    ok_skills = ManipulationSkills(ok_executor, vision, ok_servo)
+    sandbox.reset()
+    mem.reset()
+    sandbox.set_initial_obs(obs, instruction="Contract test 2")
+
+    r_schema = sandbox.execute_cell(
+        "st = robot.state()\n"
+        "for k in ('done', 'table_z_w', 'workspace_x_bounds', 'workspace_y_bounds', 'workspace_z_bounds', 'left', 'right'):\n"
+        "    assert k in st, f'missing state key {k}'\n"
+        "for k in ('x', 'y', 'z', 'pitch_deg', 'roll_deg', 'yaw_deg', 'gripper', 'holding', 'robot_xyz'):\n"
+        "    assert k in st['left'], f'missing arm state key {k}'\n"
+        # memory / memory.kv / robot.things parity
+        "memory['a'] = 1\n"
+        "memory.kv['b'] = 2\n"
+        "robot.things('c', 3)\n"
+        "assert memory['b'] == 2 and memory.kv['c'] == 3 and robot.things('a') == 1\n"
+        # measure(None) and measure(arm='left') share identical core geometry keys
+        "m1 = robot.measure('obj')\n"
+        "m2 = robot.measure('obj', arm='left', approx_xyz=np.array([-0.15, -0.05, 0.80]))\n"
+        "core_keys = ('ok', 'xyz_world', 'z_top_w', 'bbox_xy_w', 'extremes_xy_w', 'recommended_grasp_yaw_deg', 'minor_width_m')\n"
+        "for k in core_keys:\n"
+        "    assert k in m1, f'measure(None) missing {k}'\n"
+        "    assert k in m2, f'measure(arm) missing {k}'\n"
+        # gripper returns all documented keys and clamps out-of-range width
+        "g = robot.gripper('left', 1.5)\n"
+        "for k in ('ok', 'status', 'width', 'holding', 'contact', 'total_env_steps', 'reason'):\n"
+        "    assert k in g, f'gripper missing {k}'\n"
+        "assert g['ok'] is True\n"
+        # triangulate accepts to_world dicts directly
+        "tw1 = robot.to_world('cam_head', 320, 240)\n"
+        "tw2 = robot.to_world('cam_left_wrist', 320, 240)\n"
+        "tri = robot.triangulate([tw1, tw2])\n"
+        "assert 'ok' in tri and 'rms_residual_m' in tri\n"
+        # find and look return clear error key on bad view
+        "f_bad = robot.find('obj', view='bad_cam')\n"
+        "assert f_bad['ok'] is False and 'error' in f_bad\n"
+        "l_bad = robot.look(view='bad_cam')\n"
+        "assert l_bad['ok'] is False and 'error' in l_bad\n"
+        # goto wraps yaw_deg > 180 cleanly and returns ok=True
+        "gt = robot.goto('left', x=-0.15, y=-0.05, z=0.92, pitch_deg=0, roll_deg=0, yaw_deg=360.0)\n"
+        "assert gt['ok'] is True and gt['status'] == 'reached'\n"
+        "print('SDK_CONTRACT_OK')\n",
+        ok_executor, vision, ok_skills, mem, obs, lambda a: obs, lambda: False,
+    )
+    assert r_schema.ok, f"SDK schema contract failed: {r_schema.error}"
+    assert "SDK_CONTRACT_OK" in r_schema.stdout
+    print("[PASS] test_sdk_contract_and_fail_fast")
+
+
 if __name__ == "__main__":
     test_triangulation_exact_and_noisy()
     test_python_sandbox_security_and_persistence()
+    test_sdk_contract_and_fail_fast()
