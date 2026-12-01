@@ -106,17 +106,17 @@ class ExecutorConfig:
     """Universal motion-execution limits (embodiment-level, task-agnostic)."""
 
     control_hz: float = 25.0
-    max_joint_step_normal_rad: float = 0.12
-    max_joint_step_slow_rad: float = 0.05
-    max_cartesian_step_m: float = 0.015
-    max_cartesian_step_deg: float = 8.0
+    max_joint_step_normal_rad: float = 0.22
+    max_joint_step_slow_rad: float = 0.08
+    max_cartesian_step_m: float = 0.025
+    max_cartesian_step_deg: float = 12.0
     max_ik_jump_rad: float = 0.85
     max_segment_steps: int = 150
-    gripper_step_per_tick: float = 0.20
+    gripper_step_per_tick: float = 0.34
     # Parallel-jaw 180-deg tool-axis symmetry in free-space joint planning
     allow_gripper_symmetry: bool = True
     # Post-trajectory PD settling steps holding final commanded joint target
-    max_settle_steps: int = 6
+    max_settle_steps: int = 3
     # Online stall detection thresholds
     stall_window_steps: int = 6
     stall_progress_m: float = 0.0015
@@ -126,7 +126,7 @@ class ExecutorConfig:
     abort_on_empty_grasp: bool = True
     # Proprioceptive gripper contact classification thresholds (normalized [0, 1])
     gripper_closed_cmd_thresh: float = 0.15
-    gripper_empty_meas_thresh: float = 0.03
+    gripper_empty_meas_thresh: float = 0.012
     reached_pos_tol_m: float = 0.008
     reached_ang_tol_deg: float = 3.0
 

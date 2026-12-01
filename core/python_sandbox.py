@@ -570,8 +570,8 @@ class RobotCellProxy:
             print(f"[goto {arm} -> {status}] {reason}")
         return rep
 
-    # [Motion 2/4] gripper(arm, width, dwell_steps=8, check=True)
-    def gripper(self, arm: str, width: float, dwell_steps: int = 8, check: bool = True) -> dict[str, Any]:
+    # [Motion 2/4] gripper(arm, width, dwell_steps=4, check=True)
+    def gripper(self, arm: str, width: float, dwell_steps: int = 4, check: bool = True) -> dict[str, Any]:
         """Sets gripper opening in [0.0 (closed), 1.0 (open)] and reports contact/holding status."""
         if arm not in ARMS:
             raise ValueError(f"Invalid arm: {arm!r} (expected 'left' or 'right')")
