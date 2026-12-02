@@ -106,10 +106,10 @@ class ExecutorConfig:
     """Universal motion-execution limits (embodiment-level, task-agnostic)."""
 
     control_hz: float = 25.0
-    max_joint_step_normal_rad: float = 0.22
-    max_joint_step_slow_rad: float = 0.08
-    max_cartesian_step_m: float = 0.025
-    max_cartesian_step_deg: float = 12.0
+    max_joint_step_normal_rad: float = 0.15
+    max_joint_step_slow_rad: float = 0.07
+    max_cartesian_step_m: float = 0.018
+    max_cartesian_step_deg: float = 9.0
     max_ik_jump_rad: float = 0.85
     max_segment_steps: int = 150
     gripper_step_per_tick: float = 0.34
