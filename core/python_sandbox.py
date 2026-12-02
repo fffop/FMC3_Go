@@ -954,8 +954,13 @@ class RobotCellProxy:
             return {"ok": False, "query": query, "proposals": [], "error": meas.get("error", "measure_failed")}
         from core.grasp_synthesizer import GripperGeometry, synthesize_grasp_proposals
 
-        calibs = self._calibs()
-        views = self._views_rgb()
+        calibs = self._calibs_fn(self._obs)
+        vis = self._obs.get("vision") or {}
+        views = {
+            k: np.asarray(v["color"], dtype=np.uint8)
+            for k, v in vis.items()
+            if isinstance(v, Mapping) and v.get("color") is not None
+        }
         head_rgb = views.get("cam_head")
         head_calib = calibs.get("cam_head")
         mv_fn = getattr(self._vision, "multiview_fn", None)
