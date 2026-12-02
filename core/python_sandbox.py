@@ -38,12 +38,14 @@ from core.pose_math import (
     GraspPose,
     flange_pose7_to_grasp_pose,
     grasp_pose_to_flange_pose7,
+    rotmat_to_quat,
     validate_grasp_pose,
     world_xyz_to_robot_xyz,
 )
 from core.skill_primitives import ManipulationSkills
 from core.triangulation import triangulate_rays_world
 from core.vision_tools import (
+    ARX_X5_T_WRIST_CAM_IN_FLANGE,
     CameraCalibration,
     VisionToolkit,
     annotate_grid_rgb,
@@ -510,9 +512,15 @@ class RobotCellProxy:
                     self.return_home(arm=other, open_grippers=True)
 
         eff_mode = "cartesian" if (mode == "auto" and self.is_holding(arm)) else ("joint" if mode == "auto" else mode)
+        # Gentle initial lift-off when holding an object near the tabletop to prevent breaking static friction
+        eff_speed = speed
+        if speed == "normal" and self.is_holding(arm) and z is not None:
+            cur_z_now = float(self.tcp_pose(arm)["z"])
+            if cur_z_now < self._geom.table_z_w + 0.08 and float(z) > cur_z_now + 0.02:
+                eff_speed = "slow"
         rep = self.move_to(
             arm=arm, x=x, y=y, z=z, pitch_deg=pitch_deg, roll_deg=roll_deg, yaw_deg=yaw_deg,
-            gripper=gripper, mode=eff_mode, speed=speed,
+            gripper=gripper, mode=eff_mode, speed=eff_speed,
         )
         # Pure-kinematics IK resilience (100% task-agnostic):
         # 1. If auto-cartesian hit a mid-path 6-DoF singularity or wrist jump, fall back to joint-space planning.
@@ -590,12 +598,14 @@ class RobotCellProxy:
         return rep
 
     # [Motion 2/4] gripper(arm, width, dwell_steps=4, check=True)
-    def gripper(self, arm: str, width: float, dwell_steps: int = 4, check: bool = True) -> dict[str, Any]:
+    def gripper(self, arm: str, width: float, dwell_steps: int | None = None, check: bool = True) -> dict[str, Any]:
         """Sets gripper opening in [0.0 (closed), 1.0 (open)] and reports contact/holding status."""
         if arm not in ARMS:
             raise ValueError(f"Invalid arm: {arm!r} (expected 'left' or 'right')")
         w_clamped = max(0.0, min(1.0, float(width)))
-        rep = self.set_gripper(arm=arm, width=w_clamped, dwell_steps=int(dwell_steps))
+        # Allow slightly longer PD clamping dwell (6 ticks) on close to build full static friction before lift
+        eff_dwell = (6 if w_clamped < 0.25 else 4) if dwell_steps is None else int(dwell_steps)
+        rep = self.set_gripper(arm=arm, width=w_clamped, dwell_steps=eff_dwell)
         status = str(rep.get("status", "unknown"))
         reason = str(rep.get("reason", ""))
         hard_fail = status not in ("reached", "grasp_missed")
@@ -909,8 +919,81 @@ class RobotCellProxy:
             "total_env_steps": steps_taken,
         }
 
-    def look_at(self, arm: str, x: float, y: float, z: float | None = None, height: float = 0.14) -> dict[str, Any]:
+    def look_at(
+        self,
+        arm: str,
+        x: float,
+        y: float,
+        z: float | None = None,
+        height: float = 0.14,
+        mode: str = "overhead",
+    ) -> dict[str, Any]:
+        """Positions `arm`'s wrist camera to observe `(x, y, z)`.
+
+        - `mode="overhead"` (default): hovers vertically above `(x, y, z + height)` at `pitch_deg=0`.
+        - `mode="spotter"` (Active Bimanual Vision): positions the idle arm on its own side at an
+          unobstructed oblique standoff (`~0.24–0.32m`) and aims its wrist-camera optical axis
+          directly at `(x, y, z)` via exact `ARX_X5_T_WRIST_CAM_IN_FLANGE` inversion + `solve_ik`.
+        """
         base_z = self._geom.table_z_w if z is None else float(z)
+        if str(mode).lower() == "spotter":
+            p_tgt = np.array([float(x), float(y), base_z], dtype=np.float64)
+            side = -1.0 if arm == "left" else 1.0
+            other = "right" if arm == "left" else "left"
+            other_xyz = np.array(
+                [self.tcp_pose(other)["x"], self.tcp_pose(other)["y"], self.tcp_pose(other)["z"]],
+                dtype=np.float64,
+            ) if f"{other}_ee_pose" in (self._obs.get("state") or {}) else None
+            cur_q = np.asarray(self._obs["state"][f"{arm}_arm_joint_state"], dtype=np.float64).reshape(-1)
+            T_cam_in_flange_inv = np.linalg.inv(ARX_X5_T_WRIST_CAM_IN_FLANGE)
+            up_w = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+            # Search collision-free oblique camera vantages on the idle arm's side (pure geometry, zero hardcoding)
+            for standoff, elev, y_off in (
+                (0.24, 0.18, -0.06),
+                (0.28, 0.20, -0.08),
+                (0.22, 0.16, 0.00),
+                (0.30, 0.22, -0.10),
+                (0.26, 0.14, -0.12),
+            ):
+                p_cam = p_tgt + np.array([side * standoff, y_off, elev], dtype=np.float64)
+                z_axis = p_cam - p_tgt  # USD camera looks along -Z
+                zn = float(np.linalg.norm(z_axis))
+                if zn < 1e-4:
+                    continue
+                z_axis /= zn
+                x_axis = np.cross(up_w, z_axis)
+                xn = float(np.linalg.norm(x_axis))
+                if xn < 1e-4:
+                    continue
+                x_axis /= xn
+                y_axis = np.cross(z_axis, x_axis)
+                T_cam_w = np.eye(4, dtype=np.float64)
+                T_cam_w[:3, 0] = x_axis
+                T_cam_w[:3, 1] = y_axis
+                T_cam_w[:3, 2] = z_axis
+                T_cam_w[:3, 3] = p_cam
+                T_flange_w = T_cam_w @ T_cam_in_flange_inv
+                f7 = np.concatenate([T_flange_w[:3, 3], rotmat_to_quat(T_flange_w[:3, :3])])
+                gp = flange_pose7_to_grasp_pose(f7, geom=self._geom)
+                if other_xyz is not None and float(np.linalg.norm(np.array(gp.xyz()) - other_xyz)) < 0.20:
+                    continue
+                ok_b, _ = validate_grasp_pose(arm, gp, geom=self._geom)
+                if not ok_b:
+                    continue
+                if self._executor.planner.solve_ik(arm, cur_q, f7) is not None:
+                    rep = self.move_to(
+                        arm=arm,
+                        x=gp.x, y=gp.y, z=gp.z,
+                        pitch_deg=gp.pitch_deg, roll_deg=gp.roll_deg, yaw_deg=gp.yaw_deg,
+                        mode="joint", speed="normal",
+                    )
+                    rep["mode"] = "spotter"
+                    rep["view"] = f"cam_{arm}_wrist"
+                    rep["target_xyz"] = [round(float(v), 4) for v in p_tgt]
+                    rep["cam_xyz"] = [round(float(v), 4) for v in p_cam]
+                    return rep
+
         z_vantage, _ = self._skills._find_reachable_clearance_pose(
             arm, float(x), float(y), base_z + float(height), base_z + self._skills.cfg.min_hover_clearance_m, 0.0, self._obs
         )

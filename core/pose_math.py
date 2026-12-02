@@ -81,7 +81,7 @@ MAX_WORLD_Z_M = DEFAULT_GEOMETRY.max_world_z_m
 
 ANGLE_BOUNDS_DEG: dict[str, tuple[float, float]] = {
     "pitch_deg": (-180.0, 180.0),
-    "roll_deg": (-89.9, 89.9),
+    "roll_deg": (-135.0, 135.0),
     "yaw_deg": (-180.0, 180.0),
 }
 GRIPPER_BOUNDS: tuple[float, float] = (0.0, 1.0)
