@@ -515,7 +515,18 @@ class KeyposeAgentLoop:
         self.reset()
         obs = initial_obs
         extra = obs.get("extra_info") or {}
-        instruction = str(extra.get("detailed_instruction") or obs.get("instruction") or "")
+        # Combine dynamic per-episode instruction (e.g. obs["instruction"] / language_instruction)
+        # with static detailed_instruction so per-episode goals are never shadowed.
+        _inst_parts: list[str] = []
+        for _k in ("instruction", "language_instruction", "prompt", "goal", "task_instruction"):
+            _v = obs.get(_k)
+            if isinstance(_v, str) and _v.strip() and _v.strip() not in _inst_parts:
+                _inst_parts.append(_v.strip())
+        for _k in ("instruction", "language_instruction", "prompt", "goal", "task_instruction", "detailed_instruction"):
+            _v = extra.get(_k)
+            if isinstance(_v, str) and _v.strip() and _v.strip() not in _inst_parts:
+                _inst_parts.append(_v.strip())
+        instruction = "\n\n".join(_inst_parts)
         self.sandbox.set_initial_obs(obs, instruction=instruction)
         explicit_calibs = calibs
 

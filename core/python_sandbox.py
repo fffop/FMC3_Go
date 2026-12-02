@@ -515,47 +515,66 @@ class RobotCellProxy:
             gripper=gripper, mode=eff_mode, speed=speed,
         )
         # Pure-kinematics IK resilience (100% task-agnostic):
-        # 1. If auto-cartesian hit a mid-path 6-DoF singularity, fall back to joint-space planning.
-        if rep.get("status") == "ik_failed" and mode == "auto" and eff_mode == "cartesian":
+        # 1. If auto-cartesian hit a mid-path 6-DoF singularity or wrist jump, fall back to joint-space planning.
+        if rep.get("status") in ("ik_failed", "ik_jump") and mode == "auto" and eff_mode == "cartesian":
             rep = self.move_to(
                 arm=arm, x=x, y=y, z=z, pitch_deg=pitch_deg, roll_deg=roll_deg, yaw_deg=yaw_deg,
                 gripper=gripper, mode="joint", speed=speed,
             )
-        # 2. If an elevated hover pose exceeds the upper 6-DoF IK envelope, search 2-6cm lower Z
-        #    (and 180-deg jaw symmetry when empty) via 1ms solve_ik.
-        if rep.get("status") == "ik_failed" and z is not None and float(z) > self._geom.table_z_w + 0.08:
+        # 2. If exact target pose is IK-unreachable at strict vertical pitch (e.g. far +Y reach or tall
+        #    obstacle clearance), try gentle pitch relaxation (+10..+40 deg) at the EXACT (x, y, z) first,
+        #    before falling back to slight Z lowering on elevated hover poses.
+        if rep.get("status") == "ik_failed":
             cur_p = self.tcp_pose(arm)
             tx = cur_p["x"] if x is None else float(x)
             ty = cur_p["y"] if y is None else float(y)
+            tz = cur_p["z"] if z is None else float(z)
             tp = cur_p["pitch_deg"] if pitch_deg is None else float(pitch_deg)
             tr = cur_p["roll_deg"] if roll_deg is None else float(roll_deg)
             tyaw = cur_p["yaw_deg"] if yaw_deg is None else float(yaw_deg)
             cur_q = np.asarray(self._obs["state"][f"{arm}_arm_joint_state"], dtype=np.float64).reshape(-1)
             yaw_cands = [tyaw, ((tyaw + 180.0 + 180.0) % 360.0) - 180.0] if not self.is_holding(arm) else [tyaw]
-            z_floor = self._geom.table_z_w + 0.06
-            found_alt: tuple[float, float] | None = None
-            for dz in (0.0, -0.02, -0.04, -0.06):
-                zc = max(z_floor, float(z) + dz)
-                for yc in yaw_cands:
-                    if dz == 0.0 and yc == tyaw:
-                        continue
-                    gp = GraspPose(x=tx, y=ty, z=zc, pitch_deg=tp, roll_deg=tr, yaw_deg=yc)
-                    ok_b, _ = validate_grasp_pose(arm, gp, geom=self._geom)
-                    if not ok_b:
-                        continue
-                    if self._executor.planner.solve_ik(arm, cur_q, grasp_pose_to_flange_pose7(gp, geom=self._geom)) is not None:
-                        found_alt = (zc, yc)
+
+            found_alt: tuple[float, float, float] | None = None
+            # 2a. Preserve exact (x, y, z) by relaxing near-vertical pitch (0..15 deg -> +10..+40 deg)
+            if abs(tp) <= 15.0:
+                for dp in (10.0, 20.0, 30.0, 40.0):
+                    pc = tp + dp
+                    for yc in yaw_cands:
+                        gp = GraspPose(x=tx, y=ty, z=tz, pitch_deg=pc, roll_deg=tr, yaw_deg=yc)
+                        ok_b, _ = validate_grasp_pose(arm, gp, geom=self._geom)
+                        if not ok_b:
+                            continue
+                        if self._executor.planner.solve_ik(arm, cur_q, grasp_pose_to_flange_pose7(gp, geom=self._geom)) is not None:
+                            found_alt = (tz, pc, yc)
+                            break
+                    if found_alt is not None:
                         break
-                if found_alt is not None:
-                    break
+            # 2b. If still unreachable on an elevated hover pose, search 2-6cm lower Z
+            if found_alt is None and z is not None and float(z) > self._geom.table_z_w + 0.08:
+                z_floor = self._geom.table_z_w + 0.06
+                for dz in (0.0, -0.02, -0.04, -0.06):
+                    zc = max(z_floor, float(z) + dz)
+                    for yc in yaw_cands:
+                        if dz == 0.0 and yc == tyaw:
+                            continue
+                        gp = GraspPose(x=tx, y=ty, z=zc, pitch_deg=tp, roll_deg=tr, yaw_deg=yc)
+                        ok_b, _ = validate_grasp_pose(arm, gp, geom=self._geom)
+                        if not ok_b:
+                            continue
+                        if self._executor.planner.solve_ik(arm, cur_q, grasp_pose_to_flange_pose7(gp, geom=self._geom)) is not None:
+                            found_alt = (zc, tp, yc)
+                            break
+                    if found_alt is not None:
+                        break
             if found_alt is not None:
-                zc, yc = found_alt
+                zc, pc, yc = found_alt
                 rep = self.move_to(
-                    arm=arm, x=x, y=y, z=zc, pitch_deg=pitch_deg, roll_deg=roll_deg, yaw_deg=yc,
+                    arm=arm, x=x, y=y, z=zc, pitch_deg=pc, roll_deg=roll_deg, yaw_deg=yc,
                     gripper=gripper, mode="joint", speed=speed,
                 )
                 if rep.get("status") == "reached":
-                    print(f"[goto {arm}] IK-adjusted z={float(z):.3f}->{zc:.3f}, yaw={tyaw:.0f}->{yc:.0f}")
+                    print(f"[goto {arm}] IK-adjusted z={tz:.3f}->{zc:.3f}, pitch={tp:.0f}->{pc:.0f}, yaw={tyaw:.0f}->{yc:.0f}")
         ok_reached = rep.get("status") == "reached"
         rep["ok"] = ok_reached
         if not ok_reached:
