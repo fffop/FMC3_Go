@@ -498,8 +498,12 @@ class RobotCellProxy:
                             perp = np.abs(rel[:, 0] * (-u_seg[1]) + rel[:, 1] * u_seg[0])
                             in_corr = (proj >= 0.04) & (proj <= seg_len - 0.04) & (perp <= 0.06)
                             if int(np.count_nonzero(in_corr)) >= 8:
-                                z_hi = float(np.percentile(s_pts[in_corr, 2], 97))
-                                z_obs_clear = max(z_obs_clear, z_hi + 0.05)
+                                # Ignore robot forearm points (>20cm above table); cap obstacle clearance at +20cm
+                                obs_z = s_pts[in_corr, 2]
+                                obs_z = obs_z[obs_z <= self._geom.table_z_w + 0.22]
+                                if obs_z.size >= 8:
+                                    z_hi = float(np.percentile(obs_z, 95))
+                                    z_obs_clear = max(z_obs_clear, min(self._geom.table_z_w + 0.20, z_hi + 0.04))
                 except Exception:
                     pass
                 z_safe = min(self._geom.max_world_z_m, max(cur_p0["z"], tz0 + 0.10, z_obs_clear))
@@ -567,9 +571,18 @@ class RobotCellProxy:
             yaw_cands = [tyaw, ((tyaw + 180.0 + 180.0) % 360.0) - 180.0] if not self.is_holding(arm) else [tyaw]
 
             found_alt: tuple[float, float, float] | None = None
-            # 2a. Preserve exact (x, y, z) by relaxing near-vertical pitch (0..15 deg -> +10..+40 deg)
-            if abs(tp) <= 15.0:
-                for dp in (10.0, 20.0, 30.0, 40.0):
+            is_elevated = tz > self._geom.table_z_w + 0.08
+            # 2a. First try exact 180-deg parallel-jaw symmetry at the exact (x, y, z, pitch) when empty
+            if len(yaw_cands) > 1:
+                yc = yaw_cands[1]
+                gp = GraspPose(x=tx, y=ty, z=tz, pitch_deg=tp, roll_deg=tr, yaw_deg=yc)
+                ok_b, _ = validate_grasp_pose(arm, gp, geom=self._geom)
+                if ok_b and self._executor.planner.solve_ik(arm, cur_q, grasp_pose_to_flange_pose7(gp, geom=self._geom)) is not None:
+                    found_alt = (tz, tp, yc)
+            # 2b. Only on elevated transit/hover poses (NEVER at tabletop grasp height, where joint-space
+            #     pitch tilt sweeps sideways and flings objects!), try gentle +10/+20 deg pitch relaxation.
+            if found_alt is None and is_elevated and abs(tp) <= 15.0:
+                for dp in (10.0, 20.0):
                     pc = tp + dp
                     for yc in yaw_cands:
                         gp = GraspPose(x=tx, y=ty, z=tz, pitch_deg=pc, roll_deg=tr, yaw_deg=yc)
@@ -581,8 +594,8 @@ class RobotCellProxy:
                             break
                     if found_alt is not None:
                         break
-            # 2b. If still unreachable on an elevated hover pose, search 2-6cm lower Z
-            if found_alt is None and z is not None and float(z) > self._geom.table_z_w + 0.08:
+            # 2c. If still unreachable on an elevated hover pose, search 2-6cm lower Z
+            if found_alt is None and is_elevated:
                 z_floor = self._geom.table_z_w + 0.06
                 for dz in (0.0, -0.02, -0.04, -0.06):
                     zc = max(z_floor, float(z) + dz)
