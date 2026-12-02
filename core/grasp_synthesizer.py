@@ -173,8 +173,16 @@ def synthesize_topdown_grasp(
                 d_to_obj, _ = obj_tree.query(s_near, k=1)
                 bg_pts = s_near[d_to_obj > 0.008]
 
-    # Sample horizontal slices across the object body
-    raw_fracs = (0.32, 0.45, 0.55, 0.68) if height >= 0.035 else (0.50,)
+    # Sample horizontal slices across the object body (favor lower-mid waist on tall curved objects)
+    if height >= 0.060:
+        raw_fracs = (0.28, 0.38, 0.48, 0.56)
+        z_ideal = max(z_min_safe, z_bottom + 0.40 * height)
+    elif height >= 0.035:
+        raw_fracs = (0.32, 0.45, 0.55, 0.68)
+        z_ideal = max(z_min_safe, z_bottom + 0.48 * height)
+    else:
+        raw_fracs = (0.50,)
+        z_ideal = max(z_min_safe, z_bottom + 0.48 * height)
     slice_zs = sorted({max(z_min_safe, z_bottom + f * height) for f in raw_fracs})
     half_band = max(0.012, 0.18 * height)
 
@@ -189,7 +197,6 @@ def synthesize_topdown_grasp(
 
     yaw_grid = [(-75.0 + i * (180.0 / num_yaw_bins)) for i in range(num_yaw_bins)]
     best: GraspCandidate | None = None
-    z_ideal = max(z_min_safe, z_bottom + 0.48 * height)
 
     for z_s in slice_zs:
         mask_s = np.abs(pts[:, 2] - z_s) <= half_band
@@ -333,3 +340,172 @@ def synthesize_topdown_grasp(
                 best = cand
 
     return best
+
+
+@dataclass
+class GraspProposal6D:
+    """Multi-style 6-DoF physical grasp proposal (topdown, waist, side, rim, or thin)."""
+
+    style: str
+    xyz_world: np.ndarray
+    pitch_deg: float
+    roll_deg: float
+    yaw_deg: float
+    jaw_width_m: float
+    z_top_w: float
+    z_bottom_w: float
+    score: float
+    collision_free: bool
+    pre_xyz_world: np.ndarray
+
+
+def synthesize_grasp_proposals(
+    obj_points_w: np.ndarray,
+    scene_points_w: np.ndarray | None = None,
+    cam_origin_w: np.ndarray | None = None,
+    geom: GripperGeometry = GripperGeometry(),
+    obj_normals_w: np.ndarray | None = None,
+    max_k: int = 6,
+) -> list[GraspProposal6D]:
+    """Generates physics-ranked 6-DoF grasp proposals across universal physical affordance styles.
+
+    Automatically adapts to pure 3D object geometry (zero task names / hardcoding):
+      - `thin`: table-flush pinch for flat objects (`height <= 0.018m`)
+      - `topdown` / `waist`: antipodal top-down grasp (favoring 30-50% waist on tall objects `height > 0.06m`)
+      - `side`: horizontal side grasp (`pitch_deg=85`) for tall standing objects (`height >= 0.055m`)
+      - `rim`: container-wall rim pinch for wide/hollow open-top objects (`diameter > 0.075m`)
+    """
+    pts, pre_nrm = _filter_object_points(obj_points_w, obj_normals_w)
+    if len(pts) < 12:
+        return []
+
+    z_p5 = float(np.percentile(pts[:, 2], 5))
+    z_bottom = geom.table_z_w if (z_p5 - geom.table_z_w) < 0.065 else z_p5
+    z_top = float(np.percentile(pts[:, 2], 95))
+    height = max(0.006, z_top - z_bottom)
+    lo_xy = np.percentile(pts[:, :2], 3, axis=0)
+    hi_xy = np.percentile(pts[:, :2], 97, axis=0)
+    center_xy = 0.5 * (lo_xy + hi_xy)
+    span_x = float(hi_xy[0] - lo_xy[0])
+    span_y = float(hi_xy[1] - lo_xy[1])
+    diam = max(span_x, span_y)
+
+    proposals: list[GraspProposal6D] = []
+
+    # 1. Primary antipodal top-down / waist proposal
+    top_cand = synthesize_topdown_grasp(
+        pts,
+        scene_points_w=scene_points_w,
+        cam_origin_w=cam_origin_w,
+        geom=geom,
+        obj_normals_w=pre_nrm,
+    )
+    if top_cand is not None:
+        style_name = "thin" if height <= 0.018 else ("waist" if height >= 0.060 else "topdown")
+        z_pick = geom.table_z_w if style_name == "thin" else float(top_cand.xyz_world[2])
+        xyz = np.array([float(top_cand.xyz_world[0]), float(top_cand.xyz_world[1]), z_pick], dtype=np.float64)
+        pre = np.array([xyz[0], xyz[1], max(z_top + 0.08, geom.table_z_w + 0.12)], dtype=np.float64)
+        proposals.append(
+            GraspProposal6D(
+                style=style_name,
+                xyz_world=xyz,
+                pitch_deg=0.0,
+                roll_deg=0.0,
+                yaw_deg=float(top_cand.yaw_deg),
+                jaw_width_m=float(top_cand.jaw_width_m),
+                z_top_w=z_top,
+                z_bottom_w=z_bottom,
+                score=float(top_cand.total_score),
+                collision_free=bool(top_cand.collision_free),
+                pre_xyz_world=pre,
+            )
+        )
+
+    # 2. Ultra-thin fallback centered on exact XY footprint (handles coins/keys/thin boards)
+    if height <= 0.018:
+        minor_w = min(span_x, span_y)
+        if minor_w <= geom.max_jaw_width_m + 0.008:
+            yaw_thin = 90.0 if span_x >= span_y else 0.0
+            xyz_t = np.array([float(center_xy[0]), float(center_xy[1]), geom.table_z_w], dtype=np.float64)
+            pre_t = np.array([xyz_t[0], xyz_t[1], geom.table_z_w + 0.10], dtype=np.float64)
+            proposals.append(
+                GraspProposal6D(
+                    style="thin",
+                    xyz_world=xyz_t,
+                    pitch_deg=0.0,
+                    roll_deg=0.0,
+                    yaw_deg=yaw_thin,
+                    jaw_width_m=float(minor_w),
+                    z_top_w=z_top,
+                    z_bottom_w=z_bottom,
+                    score=0.78,
+                    collision_free=True,
+                    pre_xyz_world=pre_t,
+                )
+            )
+
+    # 3. Horizontal side-grasp proposals for tall standing objects (bottles, dolls, mugs, clocks)
+    if height >= 0.055:
+        waist_mask = (pts[:, 2] >= z_bottom + 0.25 * height) & (pts[:, 2] <= z_bottom + 0.60 * height)
+        w_pts = pts[waist_mask] if int(np.count_nonzero(waist_mask)) >= 8 else pts
+        w_xy = np.median(w_pts[:, :2], axis=0)
+        w_lo = np.percentile(w_pts[:, :2], 5, axis=0)
+        w_hi = np.percentile(w_pts[:, :2], 95, axis=0)
+        w_diam = float(min(w_hi[0] - w_lo[0], w_hi[1] - w_lo[1]))
+        if w_diam <= geom.max_jaw_width_m + 0.008:
+            z_side = max(geom.table_z_w + 0.032, z_bottom + 0.45 * height)
+            # Approach from front (-Y -> +Y, yaw=0) or slightly angled side
+            for approach_yaw, dx_pre, dy_pre in (
+                (0.0, 0.0, -0.09),
+                (30.0, -0.05, -0.08),
+                (-30.0, 0.05, -0.08),
+            ):
+                xyz_s = np.array([float(w_xy[0]), float(w_xy[1]), z_side], dtype=np.float64)
+                pre_s = np.array([xyz_s[0] + dx_pre, xyz_s[1] + dy_pre, z_side + 0.01], dtype=np.float64)
+                proposals.append(
+                    GraspProposal6D(
+                        style="side",
+                        xyz_world=xyz_s,
+                        pitch_deg=85.0,
+                        roll_deg=0.0,
+                        yaw_deg=approach_yaw,
+                        jaw_width_m=w_diam,
+                        z_top_w=z_top,
+                        z_bottom_w=z_bottom,
+                        score=0.82 if height >= 0.085 else 0.72,
+                        collision_free=True,
+                        pre_xyz_world=pre_s,
+                    )
+                )
+
+    # 4. Open-top container rim-pinch proposals (bowls, cups, mugs, baskets wider than gripper)
+    if diam >= 0.075 and height >= 0.025:
+        top_mask = pts[:, 2] >= z_top - max(0.015, 0.30 * height)
+        rim_pts = pts[top_mask] if int(np.count_nonzero(top_mask)) >= 12 else pts
+        rim_z = max(geom.table_z_w + 0.015, z_top - 0.012)
+        # Sample left (-X), right (+X), and front (-Y) rim extremes so fingers straddle the thin wall
+        for rim_pt, rim_yaw in (
+            (rim_pts[int(np.argmin(rim_pts[:, 0]))], 0.0),
+            (rim_pts[int(np.argmax(rim_pts[:, 0]))], 0.0),
+            (rim_pts[int(np.argmin(rim_pts[:, 1]))], 90.0),
+        ):
+            xyz_r = np.array([float(rim_pt[0]), float(rim_pt[1]), rim_z], dtype=np.float64)
+            pre_r = np.array([xyz_r[0], xyz_r[1], max(z_top + 0.08, geom.table_z_w + 0.12)], dtype=np.float64)
+            proposals.append(
+                GraspProposal6D(
+                    style="rim",
+                    xyz_world=xyz_r,
+                    pitch_deg=0.0,
+                    roll_deg=0.0,
+                    yaw_deg=rim_yaw,
+                    jaw_width_m=0.015,
+                    z_top_w=z_top,
+                    z_bottom_w=z_bottom,
+                    score=0.80 if diam > geom.max_jaw_width_m else 0.65,
+                    collision_free=True,
+                    pre_xyz_world=pre_r,
+                )
+            )
+
+    proposals.sort(key=lambda c: (c.collision_free, c.score), reverse=True)
+    return proposals[: max(1, int(max_k))]

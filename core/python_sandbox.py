@@ -479,7 +479,30 @@ class RobotCellProxy:
             ty0 = cur_p0["y"] if y is None else float(y)
             tz0 = float(z)
             if math.hypot(tx0 - cur_p0["x"], ty0 - cur_p0["y"]) > 0.08 and tz0 < self._geom.table_z_w + 0.08:
-                z_safe = min(self._geom.max_world_z_m, max(cur_p0["z"], tz0 + 0.10, self._geom.table_z_w + 0.12))
+                z_obs_clear = self._geom.table_z_w + 0.12
+                # Query cached MoGe-2 3D scene cloud along transit corridor to clear tall box walls/bottles/towers
+                try:
+                    mv_fn = getattr(self._vision, "multiview_fn", None)
+                    mv_self = getattr(mv_fn, "__self__", None)
+                    rec = getattr(mv_self, "_cache_val", None)
+                    s_pts = getattr(rec, "scene_points_w", None) if rec is not None else None
+                    if s_pts is not None and len(s_pts) > 0:
+                        p0 = np.array([cur_p0["x"], cur_p0["y"]], dtype=np.float64)
+                        p1 = np.array([tx0, ty0], dtype=np.float64)
+                        seg = p1 - p0
+                        seg_len = float(np.linalg.norm(seg))
+                        if seg_len > 0.06:
+                            u_seg = seg / seg_len
+                            rel = s_pts[:, :2] - p0
+                            proj = rel @ u_seg
+                            perp = np.abs(rel[:, 0] * (-u_seg[1]) + rel[:, 1] * u_seg[0])
+                            in_corr = (proj >= 0.04) & (proj <= seg_len - 0.04) & (perp <= 0.06)
+                            if int(np.count_nonzero(in_corr)) >= 8:
+                                z_hi = float(np.percentile(s_pts[in_corr, 2], 97))
+                                z_obs_clear = max(z_obs_clear, z_hi + 0.05)
+                except Exception:
+                    pass
+                z_safe = min(self._geom.max_world_z_m, max(cur_p0["z"], tz0 + 0.10, z_obs_clear))
                 rep_hi = self.goto(
                     arm=arm, x=tx0, y=ty0, z=z_safe,
                     pitch_deg=pitch_deg, roll_deg=roll_deg, yaw_deg=yaw_deg,
@@ -918,6 +941,93 @@ class RobotCellProxy:
             "arm": arm,
             "total_env_steps": steps_taken,
         }
+
+    def grasp_proposals(
+        self,
+        query: str,
+        arm: str | None = None,
+        max_k: int = 5,
+    ) -> dict[str, Any]:
+        """Returns IK-filtered 6-DoF physical grasp proposals (topdown, waist, side, rim, thin) from MoGe-2 + SAM 2.1."""
+        meas = self.measure(query)
+        if not meas.get("ok"):
+            return {"ok": False, "query": query, "proposals": [], "error": meas.get("error", "measure_failed")}
+        from core.grasp_synthesizer import GripperGeometry, synthesize_grasp_proposals
+
+        calibs = self._calibs()
+        views = self._views_rgb()
+        head_rgb = views.get("cam_head")
+        head_calib = calibs.get("cam_head")
+        mv_fn = getattr(self._vision, "multiview_fn", None)
+        mv_self = getattr(mv_fn, "__self__", None)
+        rec = getattr(mv_self, "_cache_val", None)
+        if rec is None and callable(mv_fn) and head_rgb is not None and head_calib is not None:
+            rec = mv_fn(views, calibs)
+        if rec is None or "cam_head" not in rec.point_maps_w:
+            return {"ok": True, "query": query, "proposals": [], "measure": meas}
+
+        pm = rec.point_maps_w["cam_head"]
+        nm = rec.normal_maps_w.get("cam_head")
+        uv = meas.get("pixel_uv")
+        seg_fn = getattr(self._vision, "segment_fn", None)
+        obj_pts = None
+        obj_nrms = None
+        if callable(seg_fn) and head_rgb is not None and uv is not None:
+            mask = seg_fn(head_rgb, float(uv[0]), float(uv[1]))
+            if mask is not None and int(np.count_nonzero(mask)) >= 12:
+                pts_m = pm[mask].astype(np.float64)
+                fin = np.all(np.isfinite(pts_m), axis=1)
+                if int(np.count_nonzero(fin)) >= 12:
+                    obj_pts = pts_m[fin]
+                    if nm is not None:
+                        obj_nrms = nm[mask].astype(np.float64)[fin]
+        if obj_pts is None:
+            return {"ok": True, "query": query, "proposals": [], "measure": meas}
+
+        raw_props = synthesize_grasp_proposals(
+            obj_pts,
+            scene_points_w=getattr(rec, "scene_points_w", None),
+            cam_origin_w=head_calib.T_cam_to_world[:3, 3] if head_calib is not None else None,
+            geom=GripperGeometry(table_z_w=self._geom.table_z_w),
+            obj_normals_w=obj_nrms,
+            max_k=max(8, int(max_k) * 2),
+        )
+        arms_to_check = (arm,) if arm in ARMS else ("left", "right")
+        out_props: list[dict[str, Any]] = []
+        for p in raw_props:
+            for a in arms_to_check:
+                gp = GraspPose(
+                    x=float(p.xyz_world[0]),
+                    y=float(p.xyz_world[1]),
+                    z=float(p.xyz_world[2]),
+                    pitch_deg=float(p.pitch_deg),
+                    roll_deg=float(p.roll_deg),
+                    yaw_deg=float(p.yaw_deg),
+                )
+                ok_b, _ = validate_grasp_pose(a, gp, geom=self._geom)
+                if not ok_b:
+                    continue
+                cur_q = np.asarray(self._obs["state"][f"{a}_arm_joint_state"], dtype=np.float64).reshape(-1)
+                if self._executor.planner.solve_ik(a, cur_q, grasp_pose_to_flange_pose7(gp, geom=self._geom)) is None:
+                    continue
+                out_props.append({
+                    "arm": a,
+                    "style": p.style,
+                    "x": round(gp.x, 4),
+                    "y": round(gp.y, 4),
+                    "z": round(gp.z, 4),
+                    "pitch_deg": round(gp.pitch_deg, 1),
+                    "roll_deg": round(gp.roll_deg, 1),
+                    "yaw_deg": round(gp.yaw_deg, 1),
+                    "jaw_width_m": round(float(p.jaw_width_m), 4),
+                    "score": round(float(p.score), 3),
+                    "pre_xyz": [round(float(v), 4) for v in p.pre_xyz_world],
+                })
+                if len(out_props) >= int(max_k):
+                    break
+            if len(out_props) >= int(max_k):
+                break
+        return {"ok": True, "query": query, "proposals": out_props, "measure": meas}
 
     def look_at(
         self,
