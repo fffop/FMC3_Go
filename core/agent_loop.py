@@ -74,10 +74,10 @@ FROZEN_SYSTEM_PROMPT = """You are a general-purpose bimanual robot coding agent 
   - `robot.measure(query, arm=None, plane_z_w=None, approx_xyz=None)` -> `{ok, xyz_world: [x,y,z], z_top_w, bbox_xy_w: [xmin,ymin,xmax,ymax], extremes_xy_w: {min_x,max_x,min_y,max_y}, recommended_grasp_yaw_deg, minor_width_m}` (same core keys whether `arm` is `None` or `"left"|"right"`; pass `arm="left"|"right"` for **active head+wrist ray triangulation** ~1–2mm 3D accuracy, also returning `rms_residual_m, max_parallax_deg, num_views`).
   - `robot.to_world(view, u, v, plane_z_w=None)` -> `{ray_origin: [x,y,z], ray_dir: [dx,dy,dz], plane_xyz: [x,y,z]}`.
   - `robot.to_pixel(view, xyz_w)` -> `[u, v]` or `None`.
-  - Also available: `robot.triangulate(rays)` (accepts `(origin, dir)` pairs or `to_world(...)` dicts -> `{ok, xyz_world, rms_residual_m, max_parallax_deg}`) and `robot.align_2d(source_query, target_query)` -> `{ok, dx_m, dy_m, dtheta_deg, current_iou, aligned_iou, source_xy_w, target_xy_w, lever_arm_xy_w, target_from_cache}`.
+  - Also available: `robot.triangulate(rays)` (accepts `(origin, dir)` pairs or `to_world(...)` dicts -> `{ok, xyz_world, rms_residual_m, max_parallax_deg}`), `robot.align_2d(source_query, target_query)` -> `{ok, dx_m, dy_m, dtheta_deg, current_iou, aligned_iou, source_xy_w, target_xy_w, lever_arm_xy_w, target_from_cache}`, `robot.grasp_proposals(query, arm=None, max_k=5)` (IK-verified 6-DoF physical grasps: `thin`/`waist`/`side`/`rim`/`topdown` + `pre_xyz`), and `robot.look_at(arm, x, y, z=None, mode="spotter")` (aims idle arm wrist camera obliquely at `(x, y, z)` for unobstructed close-up inspection & stereo triangulation).
 - **State & Memory (5)**:
-  - `robot.task()` -> official task instruction string.
-  - `robot.state()` -> `{done, table_z_w, workspace_x_bounds, workspace_y_bounds, workspace_z_bounds, left: {x,y,z,pitch_deg,roll_deg,yaw_deg,gripper,holding,robot_xyz}, right: {...}}`.
+  - `robot.task()` -> official task instruction string (includes per-episode dynamic goal).
+  - `robot.state()` -> `{done, env_steps_used, last_arrival_err, table_z_w, workspace_x_bounds, workspace_y_bounds, workspace_z_bounds, left: {x,y,z,pitch_deg,roll_deg,yaw_deg,gripper,holding,robot_xyz}, right: {...}}`.
   - `robot.things(name=None, value=...)` -> ephemeral per-episode scene memory (synced with dict `memory` / `memory.kv`).
   - `robot.image(view="cam_head")` -> raw `(H, W, 3)` uint8 RGB `np.ndarray`.
   - `robot.camera(view="cam_head")` -> `{view, width, height, convention, K (3x3), T_cam_to_world (4x4)}`.
@@ -85,9 +85,9 @@ FROZEN_SYSTEM_PROMPT = """You are a general-purpose bimanual robot coding agent 
 ## General Operating Principles
 0. **Visual Demo Reference**: If `inspect_demo_test_time` is available in your tools, call it on Turn 1 to inspect the official visual keyframes (contact style, arm usage, manipulation sequence) before executing your first motion.
 1. **Static-vs-Dynamic Scene Memory**: On Turn 1 (when arms are clear of `cam_head`), measure static landmarks/targets ONCE and store them in `robot.things(...)` (or call `robot.align_2d` once to cache static target geometry). Later, only re-measure dynamic objects that have moved.
-2. **Short Closed-Loop Stages & Active Measurement**: Single-view `measure(query)` can have 2–4cm depth error — use `measure(query, arm=...)` (active head+wrist triangulation) whenever precise 3D height or grasp alignment matters. Execute **one coherent manipulation stage per Python cell** (e.g., measure -> grasp -> check `holding` -> place -> `robot.look()`), verifying visually before chaining the next stage instead of running long blind open-loop scripts.
-3. **Choose the closer arm** (`left` for left-side targets, `right` for right-side targets) and keep movements smooth (`speed="slow"` near contact).
-4. **Clean Completion**: Visually verify all task requirements are satisfied, call `robot.home()` if returning to initial poses is requested, then call `robot.finish(summary)` (or `finish_episode`).
+2. **Physical Grasp Affordances & Active Spotter Vision**: For non-box objects (tall/curved bodies, hollow containers, thin flat items), call `robot.grasp_proposals(query, arm=...)` instead of blind top-down center grasps. When `cam_head` is occluded or for millimeter insertion/alignment, position the idle arm with `robot.look_at(idle_arm, x, y, z, mode="spotter")` to inspect close-up before committing.
+3. **Final-1cm Closed-Loop Servoing & Smooth Rotations**: Move fast in free space, but within ~1cm of contact/insertion/release, use `speed="slow"` with small millimeter corrections and re-read cameras (`robot.look()`) between steps. Translate to target XY/Z first, then rotate; split large rotations (`>60 deg`) into 2–3 steps. For non-prehensile planar alignment (no-lift tasks), use `robot.align_2d()` + a smooth loose-jaw tabletop slide (`speed="slow"`, constant `z`) rather than repeated single-point pokes.
+4. **Budget Awareness & Clean Completion**: Monitor `robot.state()["env_steps_used"]` and `last_arrival_err`, keep enough step budget to call `robot.home()` when returning to initial poses is required, visually verify completion, then call `robot.finish(summary)`.
 """
 
 

@@ -478,7 +478,7 @@ class RobotCellProxy:
             tx0 = cur_p0["x"] if x is None else float(x)
             ty0 = cur_p0["y"] if y is None else float(y)
             tz0 = float(z)
-            if math.hypot(tx0 - cur_p0["x"], ty0 - cur_p0["y"]) > 0.08 and tz0 < self._geom.table_z_w + 0.08:
+            if math.hypot(tx0 - cur_p0["x"], ty0 - cur_p0["y"]) > self._geom.finger_length_m and tz0 < self._geom.table_z_w + self._geom.finger_length_m:
                 z_obs_clear = self._geom.table_z_w + 0.12
                 # Query cached MoGe-2 3D scene cloud along transit corridor to clear tall box walls/bottles/towers
                 try:
@@ -543,7 +543,7 @@ class RobotCellProxy:
         eff_speed = speed
         if speed == "normal" and self.is_holding(arm) and z is not None:
             cur_z_now = float(self.tcp_pose(arm)["z"])
-            if cur_z_now < self._geom.table_z_w + 0.08 and float(z) > cur_z_now + 0.02:
+            if cur_z_now < self._geom.table_z_w + self._geom.finger_length_m and float(z) > cur_z_now + 0.02:
                 eff_speed = "slow"
         rep = self.move_to(
             arm=arm, x=x, y=y, z=z, pitch_deg=pitch_deg, roll_deg=roll_deg, yaw_deg=yaw_deg,
@@ -571,7 +571,7 @@ class RobotCellProxy:
             yaw_cands = [tyaw, ((tyaw + 180.0 + 180.0) % 360.0) - 180.0] if not self.is_holding(arm) else [tyaw]
 
             found_alt: tuple[float, float, float] | None = None
-            is_elevated = tz > self._geom.table_z_w + 0.08
+            is_elevated = tz > self._geom.table_z_w + self._geom.finger_length_m
             # 2a. First try exact 180-deg parallel-jaw symmetry at the exact (x, y, z, pitch) when empty
             if len(yaw_cands) > 1:
                 yc = yaw_cands[1]
@@ -621,6 +621,11 @@ class RobotCellProxy:
                     print(f"[goto {arm}] IK-adjusted z={tz:.3f}->{zc:.3f}, pitch={tp:.0f}->{pc:.0f}, yaw={tyaw:.0f}->{yc:.0f}")
         ok_reached = rep.get("status") == "reached"
         rep["ok"] = ok_reached
+        fe = rep.get("final_errors")
+        if isinstance(fe, Mapping) and arm in fe:
+            if not hasattr(self, "_last_arrival_err"):
+                self._last_arrival_err = {}
+            self._last_arrival_err[arm] = dict(fe[arm])
         if not ok_reached:
             status = rep.get("status", "unknown")
             reason = rep.get("reason", "")
@@ -733,13 +738,17 @@ class RobotCellProxy:
         }
 
     def state(self) -> dict[str, Any]:
+        last_err = getattr(self, "_last_arrival_err", {})
         out: dict[str, Any] = {
             "done": self.is_done(),
+            "env_steps_used": int(self._total_env_steps),
             "table_z_w": self._geom.table_z_w,
             "workspace_x_bounds": list(self._geom.workspace_x_bounds),
             "workspace_y_bounds": list(self._geom.workspace_y_bounds),
             "workspace_z_bounds": list(self._geom.workspace_z_bounds),
         }
+        if last_err:
+            out["last_arrival_err"] = {k: dict(v) for k, v in last_err.items()}
         for arm in ARMS:
             if f"{arm}_ee_pose" in self._obs.get("state", {}):
                 p = self.tcp_pose(arm)
