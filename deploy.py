@@ -109,8 +109,9 @@ def eval_one_episode(TASK_ENV: Any, model_client: Any) -> None:
         max_budget_usd=max_budget_usd,
     )
     usage_tracker = VLMUsageTracker()
-    demo_root = os.environ.get("KEYPOSE_OFFICIAL_DEMO_ROOT") or None
-    demo_reader = EphemeralDemoReader(official_data_root=demo_root)
+    # Strict RoboDojo Agent Track compliance: never inspect TASK_ENV.task_name or load
+    # task-conditioned external demo files at evaluation time.
+    demo_reader = EphemeralDemoReader(official_data_root=None)
     memory = EpisodeMemory()
     sam_seg = _get_process_sam_segmenter()
     mono_depth = _get_process_mono_depth_estimator()
@@ -131,7 +132,6 @@ def eval_one_episode(TASK_ENV: Any, model_client: Any) -> None:
     )
 
     obs = TASK_ENV.get_obs()
-    task_name = str(getattr(TASK_ENV, "task_name", "") or "")
 
     def step_fn(joint_action: dict[str, Any]) -> dict[str, Any]:
         TASK_ENV.take_action(joint_action)
@@ -143,7 +143,7 @@ def eval_one_episode(TASK_ENV: Any, model_client: Any) -> None:
             step_fn=step_fn,
             is_done_fn=lambda: bool(TASK_ENV.is_episode_end()),
             calibs=None,  # Dynamically derived from public ARX X5 constants + FK obs["state"]
-            task_name_for_demo=task_name,
+            task_name_for_demo="",
             max_agent_turns=int(os.environ.get("KEYPOSE_MAX_TURNS", "60")),
         )
     except Exception as e:
