@@ -202,19 +202,33 @@ class VLMClientConfig:
     max_budget_usd: float = 0.0
 
 
+def _sanitize_for_json(obj: Any, _depth: int = 0) -> Any:
+    """Recursively converts arbitrary Python/NumPy objects & non-string dict keys to JSON-safe values."""
+    if _depth > 16:
+        return str(obj)
+    if obj is None or isinstance(obj, (str, bool, int)):
+        return obj
+    if isinstance(obj, float):
+        return obj if np.isfinite(obj) else str(obj)
+    if isinstance(obj, np.ndarray):
+        if obj.size > 64:
+            return f"<ndarray shape={list(obj.shape)} dtype={obj.dtype}>"
+        return _sanitize_for_json(obj.tolist(), _depth + 1)
+    if isinstance(obj, np.generic):
+        return _sanitize_for_json(obj.item(), _depth + 1)
+    if isinstance(obj, dict):
+        return {
+            (k if isinstance(k, (str, int, float, bool)) or k is None else str(k)): _sanitize_for_json(v, _depth + 1)
+            for k, v in obj.items()
+        }
+    if isinstance(obj, (list, tuple, set)):
+        return [_sanitize_for_json(v, _depth + 1) for v in obj]
+    return str(obj)
+
+
 def _safe_json_dumps(obj: Any, **kwargs: Any) -> str:
-    """JSON serializer that safely handles numpy arrays/scalars and non-JSON objects."""
-    def _default(o: Any) -> Any:
-        if isinstance(o, np.ndarray):
-            if o.size > 64:
-                return f"<ndarray shape={list(o.shape)} dtype={o.dtype}>"
-            return o.tolist()
-        if isinstance(o, np.generic):
-            return o.item()
-        if isinstance(o, (set, tuple)):
-            return list(o)
-        return str(o)
-    return json.dumps(obj, default=_default, **kwargs)
+    """JSON serializer that safely handles numpy arrays/scalars, tuple dict keys, NaN/Inf, and arbitrary objects."""
+    return json.dumps(_sanitize_for_json(obj), **kwargs)
 
 
 def default_openai_chat_fn(
