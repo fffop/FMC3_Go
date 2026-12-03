@@ -77,17 +77,19 @@ def eval_one_episode(TASK_ENV: Any, model_client: Any) -> None:
     planner = RoboDojoCuRoboAdapter(robot_manager, env_idx=env_idx)
     executor = KeyposeMotionExecutor(planner)
     # Dual-model split:
-    #   - Brain (System 2 RUA coder): gemini-3.1-pro-preview-customtools (strongest coding + tool use)
+    #   - Brain (System 2 RUA coder): gemini-4-neon (strongest spatial/physical reasoning + tool use)
     #   - 2D Pointing specialist:     gemini-robotics-er-2-preview (fast, cheap, embodied pointing)
     api_base = os.environ.get("KEYPOSE_API_BASE", "https://generativelanguage.googleapis.com/v1beta/openai")
     api_key_env = os.environ.get("KEYPOSE_API_KEY_ENV", "GEMINI_API_KEY")
-    model_name = os.environ.get("KEYPOSE_MODEL_NAME", "gemini-3.1-pro-preview-customtools")
+    model_name = os.environ.get("KEYPOSE_MODEL_NAME", "gemini-4-neon")
     point_model_name = os.environ.get("KEYPOSE_POINT_MODEL_NAME", "gemini-robotics-er-2-preview")
 
-    is_pro = "pro" in model_name.lower()
-    is_flash = "flash" in model_name.lower() and "robotics" not in model_name.lower()
-    default_in_usd = "2.0" if is_pro else ("0.5" if is_flash else "1.0")
-    default_out_usd = "12.0" if is_pro else ("3.0" if is_flash else "5.0")
+    ml = model_name.lower()
+    is_g4 = "gemini-4" in ml or "neon" in ml or "argon" in ml
+    is_pro = "pro" in ml
+    is_flash = "flash" in ml and "robotics" not in ml
+    default_in_usd = "3.0" if is_g4 else ("2.0" if is_pro else ("0.5" if is_flash else "1.0"))
+    default_out_usd = "15.0" if is_g4 else ("12.0" if is_pro else ("3.0" if is_flash else "5.0"))
     max_budget_usd = float(os.environ.get("KEYPOSE_MAX_BUDGET_USD", "1.0"))
 
     vlm_cfg = VLMClientConfig(
