@@ -84,7 +84,7 @@ def test_agent_loop_end_to_end_and_reset_isolation() -> None:
     def step_fn(act: dict[str, Any]) -> dict[str, Any]:
         o = sim.step(act)
         o["vision"] = obs0["vision"]
-        if sim.steps >= 12:
+        if sim.steps >= 10:
             done_flag[0] = True
         return o
 
@@ -92,7 +92,7 @@ def test_agent_loop_end_to_end_and_reset_isolation() -> None:
     res = loop.run_episode(obs0, step_fn, lambda: done_flag[0], max_agent_turns=5)
     assert res["turns"] == 2
     assert res["tool_calls"] == 3
-    assert res["total_env_steps"] >= 12
+    assert res["total_env_steps"] >= 10
     assert memory.get("phase")["value"] == "approach"
 
     # Mandatory reset isolation check

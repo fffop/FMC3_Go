@@ -2,7 +2,7 @@
 set -euo pipefail
 bench_name=${1:-RoboDojo}
 task_name=${2:-unknown}
-ckpt_name=${3:-frozen_v3_0_0}
+ckpt_name=${3:-frozen_v5_6_3}
 env_cfg_type=${4:-arx_x5}
 action_type=${5:-joint}
 seed=${6:-0}
