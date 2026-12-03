@@ -8,6 +8,10 @@ Shared conventions — argument meanings, checkpoint naming, split-machine deplo
 
 ## Architecture
 
+<p align="center">
+  <img src="docs/architecture.jpg" alt="FMC3_Go Architecture" width="100%">
+</p>
+
 - **Dual-Model Reasoning & Grounding**: `gemini-4-neon` acts as the high-level code-writing planner over an orthogonal `robot.*` SDK inside an AST-validated Python sandbox (`core/python_sandbox.py`), while `gemini-robotics-er-2-preview` provides fast 2D visual pointing.
 - **Pure-RGB Metric 3D Perception**: Combines local **SAM 2.1** segmentation (`core/sam_plugin.py`), **MoGe-2-ViT-L-Normal** monocular geometry (`core/moge_plugin.py`), zero-hardcoding RANSAC affine tabletop calibration (`core/mono_depth_plugin.py`), and active multi-view calibrated ray triangulation (`core/triangulation.py`) using head + wrist RGB cameras only.
 - **Physical 6-DoF Grasp Synthesis & Active Spotter Vision**: Synthesizes and CuRobo-IK-verifies multi-style physical grasps (`thin`, `waist`, `side`, `rim`, `topdown` in `core/grasp_synthesizer.py`), supports 2D planar silhouette alignment (`core/shape_align.py`), and positions the idle arm as an oblique close-up spotter camera (`robot.look_at(..., mode="spotter")`).
@@ -40,7 +44,9 @@ FMC3_Go/
 │   ├── skill_primitives.py      # Composable closed-loop manipulation primitives
 │   └── memory_tool.py           # Ephemeral per-episode working memory (wiped on reset)
 ├── tests/                       # 13 offline unit test suites + 55-task compliance gate
-└── docs/OPEN_LOGS.md            # Development & evaluation changelog
+└── docs/
+    ├── architecture.jpg         # System architecture diagram
+    └── OPEN_LOGS.md             # Development & evaluation changelog
 ```
 
 ## Installation
