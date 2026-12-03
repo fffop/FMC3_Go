@@ -1,12 +1,17 @@
 # FMC3_Go
 
-Evaluation-only, **RGB-only** dual-arm manipulation agent for the **RoboDojo Agent Track** (`arx_x5`, `action_type=joint`, zero privileged simulator state, zero task-specific hardcoding, zero `*` compliance risk).
+**Contributor:** FMC3 Team | **Track:** RoboDojo Agent Track (RGB-Only, Zero-Hardcoding) | **Embodiment:** ARX X5 Dual-Arm (`arx_x5`, `joint`) | **Version:** `frozen_v5_6_6`
 
-Shared conventions — argument meanings, checkpoint naming, split-machine deployment, `EVAL_ENV_TYPE` — are documented in the [XPolicyLab README](../../README.md).
+`FMC3_Go` is an evaluation-only, **RGB-only** dual-arm manipulation agent for the RoboDojo Agent Track. It pairs a frozen, task-agnostic System-2 reasoning model (`gemini-4-neon`, `reasoning_effort=medium`) and a fast 2D embodied pointing specialist (`gemini-robotics-er-2-preview`) with local pure-RGB GPU perception (SAM 2.1 + MoGe-2) and RoboDojo's CuRobo kinematics inside an isolated per-episode Python sandbox. There is no VLA checkpoint, no task-specific routing, and no training entry.
+
+Shared conventions — argument meanings, checkpoint naming, split-machine deployment, `EVAL_ENV_TYPE` — are documented in the [XPolicyLab README](../../README.md). Official results: [RoboDojo LeaderBoard](https://robodojo-benchmark.com/LeaderBoard).
 
 ## Architecture
 
-`FMC3_Go` runs a frozen, task-agnostic Python-cell agent (`gemini-4-neon` brain + `gemini-robotics-er-2-preview` 2D pointing + local pure-RGB GPU perception) over RoboDojo's CuRobo kinematics:
+- **Dual-Model Reasoning & Grounding**: `gemini-4-neon` acts as the high-level code-writing planner over an orthogonal `robot.*` SDK inside an AST-validated Python sandbox (`core/python_sandbox.py`), while `gemini-robotics-er-2-preview` provides fast 2D visual pointing.
+- **Pure-RGB Metric 3D Perception**: Combines local **SAM 2.1** segmentation (`core/sam_plugin.py`), **MoGe-2-ViT-L-Normal** monocular geometry (`core/moge_plugin.py`), zero-hardcoding RANSAC affine tabletop calibration (`core/mono_depth_plugin.py`), and active multi-view calibrated ray triangulation (`core/triangulation.py`) using head + wrist RGB cameras only.
+- **Physical 6-DoF Grasp Synthesis & Active Spotter Vision**: Synthesizes and CuRobo-IK-verifies multi-style physical grasps (`thin`, `waist`, `side`, `rim`, `topdown` in `core/grasp_synthesizer.py`), supports 2D planar silhouette alignment (`core/shape_align.py`), and positions the idle arm as an oblique close-up spotter camera (`robot.look_at(..., mode="spotter")`).
+- **Dual-Mode Motion Execution**: Translates TCP keyposes and synchronized dual-arm trajectories into collision-checked, time-aligned joint trajectories via RoboDojo's CuRobo planner (`core/curobo_adapter.py`, `core/motion_executor.py`, `core/pose_math.py`).
 
 ```text
 FMC3_Go/
@@ -14,7 +19,7 @@ FMC3_Go/
 ├── deploy.yml                   # Policy & harness configuration
 ├── model.py                     # Lightweight WS stub server (satisfies XPolicyLab protocol)
 ├── eval.sh                      # Standard XPolicyLab evaluation launcher
-├── setup_eval_policy_server.sh  # WS server launcher
+├── setup_eval_policy_server.sh  # WS policy server launcher
 ├── setup_eval_env_client.sh     # Eval client launcher
 ├── install.sh                   # Python dependency installer
 ├── download_weights.sh          # Downloads local pure-RGB weights (SAM 2.1 + MoGe-2)
@@ -34,7 +39,7 @@ FMC3_Go/
 │   ├── visual_servo.py          # Eye-in-hand wrist visual servoing
 │   ├── skill_primitives.py      # Composable closed-loop manipulation primitives
 │   └── memory_tool.py           # Ephemeral per-episode working memory (wiped on reset)
-├── tests/                       # Offline unit tests + 55-task compliance gate
+├── tests/                       # 13 offline unit test suites + 55-task compliance gate
 └── docs/OPEN_LOGS.md            # Development & evaluation changelog
 ```
 
@@ -47,7 +52,7 @@ bash policy/FMC3_Go/install.sh
 bash policy/FMC3_Go/download_weights.sh
 ```
 
-Set your Gemini API key before running:
+Set `GEMINI_API_KEY` before evaluating:
 
 ```bash
 export GEMINI_API_KEY=...
@@ -55,35 +60,50 @@ export GEMINI_API_KEY=...
 
 ## Data Processing
 
-Unsupported. `FMC3_Go` is an evaluation-only Agent Track policy with no dataset conversion step.
+Unsupported. `FMC3_Go` is an evaluation-only Agent Track adapter: `process_data.sh` is omitted and no dataset conversion is performed.
 
 ## Training
 
-Unsupported. No policy training is performed; all perception models use public pre-trained weights and the high-level planner runs via API at evaluation time.
+Unsupported. `train.sh` is omitted. All local perception models use public pre-trained weights, and high-level planning is performed at evaluation time via API.
 
 ## Evaluation
 
 Standard XPolicyLab harness entry:
 
 ```bash
+export GEMINI_API_KEY=...
+
 bash policy/FMC3_Go/eval.sh \
-  RoboDojo <task_name> frozen_v5_6_3 arx_x5 joint 0 0 0 <policy_env> <eval_env>
+  RoboDojo <task_name> frozen_v5_6_6 arx_x5 joint 0 0 0 <policy_env> <eval_env>
 ```
+
+- `action_type` must stay `joint`: TCP keyposes are the agent-facing abstraction, and RoboDojo executes the CuRobo planner's joint trajectory.
+- `env_cfg_type` is `arx_x5`. `ckpt_name` is a version tag (`frozen_v5_6_6`); no VLA weights are loaded by the WS stub server.
+- Batch evaluation (`eval_batch: false`) is not supported. For split-machine deployment via `setup_eval_policy_server.sh` / `setup_eval_env_client.sh`, follow the [XPolicyLab README](../../README.md).
 
 Offline wiring check (no Isaac Sim required):
 
 ```bash
 EVAL_ENV_TYPE=debug bash policy/FMC3_Go/eval.sh \
-  RoboDojo <task_name> frozen_v5_6_3 arx_x5 joint 0 0 0 <policy_env> <eval_env>
+  RoboDojo <task_name> frozen_v5_6_6 arx_x5 joint 0 0 0 <policy_env> <eval_env>
 ```
 
 ## Configuration
 
-Environment variables read by `deploy.py`:
+Extra `deploy.yml` keys beyond the shared set:
+
+| Key | Default | Role |
+| --- | --- | --- |
+| `ckpt_name` | `frozen_v5_6_6` | Release tag for evaluation tracking |
+| `request_timeout_s` | `1800` | Per-episode WS request timeout (seconds) |
+| `result_dir` | `"./results/fmc3_go/"` | Default evaluation output directory |
+| `obs_transform_pipeline` | `"xspark-v1.0"` | Observation transform pipeline tag |
+
+Runtime overrides (environment variables read by `deploy.py`):
 
 | Variable | Default | Role |
-|---|---|---|
-| `GEMINI_API_KEY` | *(required)* | API key for the VLM brain & 2D pointing model |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | *(required)* | API key for the VLM brain & 2D pointing specialist |
 | `KEYPOSE_API_BASE` | `https://generativelanguage.googleapis.com/v1beta/openai` | OpenAI-compatible Gemini endpoint |
 | `KEYPOSE_MODEL_NAME` | `gemini-4-neon` | High-level System-2 RUA reasoning model |
 | `KEYPOSE_POINT_MODEL_NAME` | `gemini-robotics-er-2-preview` | Fast 2D embodied pointing specialist |
@@ -93,11 +113,21 @@ Environment variables read by `deploy.py`:
 
 ## Verification & Compliance
 
-- **Strict Agent Track Compliance**: Pure RGB + proprioception only; zero simulator depth or ground-truth object poses; zero `TASK_ENV.task_name` inspection or test-time demo lookup; identical code, weights, and `FROZEN_SYSTEM_PROMPT` across all tasks; full per-episode state reset.
-- Run all offline unit tests and the automated 55-task compliance gate:
+`FMC3_Go` is engineered for **strict RoboDojo Agent Track compliance (zero `*` risk)**:
+- Pure RGB + robot proprioception only; zero simulator depth or ground-truth object poses.
+- Zero `TASK_ENV.task_name` inspection and zero test-time external demonstration lookup.
+- Identical codebase, weights, and `FROZEN_SYSTEM_PROMPT` across all tasks, with full per-episode state reset.
+
+Run all 13 offline unit test suites and the automated 55-task compliance gate:
 
 ```bash
 for t in policy/FMC3_Go/tests/test_*.py; do
   python "$t"
 done
 ```
+
+## Notes
+
+- All 3D object coordinates and surface normals are reconstructed purely from RGB frames and calibrated camera extrinsics.
+- Data processing and training are unsupported.
+- A live simulation episode requires a RoboDojo evaluator environment with CuRobo, local SAM 2.1 + MoGe-2 weights (`download_weights.sh`), and `GEMINI_API_KEY`.
