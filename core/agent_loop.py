@@ -202,6 +202,21 @@ class VLMClientConfig:
     max_budget_usd: float = 0.0
 
 
+def _safe_json_dumps(obj: Any, **kwargs: Any) -> str:
+    """JSON serializer that safely handles numpy arrays/scalars and non-JSON objects."""
+    def _default(o: Any) -> Any:
+        if isinstance(o, np.ndarray):
+            if o.size > 64:
+                return f"<ndarray shape={list(o.shape)} dtype={o.dtype}>"
+            return o.tolist()
+        if isinstance(o, np.generic):
+            return o.item()
+        if isinstance(o, (set, tuple)):
+            return list(o)
+        return str(o)
+    return json.dumps(obj, default=_default, **kwargs)
+
+
 def default_openai_chat_fn(
     cfg: VLMClientConfig,
     messages: list[dict[str, Any]],
@@ -232,7 +247,7 @@ def default_openai_chat_fn(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     url = f"{cfg.api_base.rstrip('/')}/chat/completions"
-    body = json.dumps(payload).encode("utf-8")
+    body = _safe_json_dumps(payload).encode("utf-8")
     last_err: Exception | None = None
     max_attempts = 6
     for attempt in range(max_attempts):
@@ -371,7 +386,7 @@ class KeyposeAgentLoop:
     ) -> list[dict[str, Any]]:
         summary = self._format_state_summary(obs)
         content: list[dict[str, Any]] = [
-            {"type": "text", "text": header_text + "\n" + json.dumps(summary)}
+            {"type": "text", "text": header_text + "\n" + _safe_json_dumps(summary)}
         ]
         vision = obs.get("vision", {})
         calibs = calibs or {}
@@ -434,13 +449,13 @@ class KeyposeAgentLoop:
 
         mem_snap = self.memory.snapshot()
         if mem_snap.get("plan") or mem_snap.get("kv") or mem_snap.get("events"):
-            anchor_lines.append(f"\n## Working Memory\n{json.dumps(mem_snap, ensure_ascii=False)}")
+            anchor_lines.append(f"\n## Working Memory\n{_safe_json_dumps(mem_snap, ensure_ascii=False)}")
 
         py_vars = self.sandbox.summarize_vars()
         if py_vars:
             anchor_lines.append(
                 "\n## Persistent Python Cell Variables (still live in `run_python`)\n"
-                + json.dumps(py_vars, ensure_ascii=False)
+                + _safe_json_dumps(py_vars, ensure_ascii=False)
             )
 
         anchor_content: list[dict[str, Any]] = [{"type": "text", "text": "\n".join(anchor_lines)}]
@@ -482,7 +497,7 @@ class KeyposeAgentLoop:
         try:
             os.makedirs(os.path.dirname(trace_path) or ".", exist_ok=True)
             with open(trace_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+                f.write(_safe_json_dumps(record, ensure_ascii=False) + "\n")
                 f.flush()
         except Exception:
             pass
@@ -652,7 +667,7 @@ class KeyposeAgentLoop:
                 except Exception as e:
                     args = {}
                     result_obj = {"ok": False, "error": f"Invalid JSON tool arguments: {e}"}
-                    tmsg = {"role": "tool", "tool_call_id": tc_id, "content": json.dumps(result_obj)}
+                    tmsg = {"role": "tool", "tool_call_id": tc_id, "content": _safe_json_dumps(result_obj)}
                     self._messages.append(tmsg)
                     turn_msgs.append(tmsg)
                     summary_parts.append(f"{fn_name}(invalid_json)")
@@ -1010,7 +1025,7 @@ class KeyposeAgentLoop:
                 tmsg = {
                     "role": "tool",
                     "tool_call_id": tc_id,
-                    "content": json.dumps(result_obj),
+                    "content": _safe_json_dumps(result_obj),
                 }
                 self._messages.append(tmsg)
                 turn_msgs.append(tmsg)
