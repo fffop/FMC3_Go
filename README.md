@@ -9,7 +9,7 @@ Shared conventions — argument meanings, checkpoint naming, split-machine deplo
 ## Architecture
 
 <p align="center">
-  <img src="docs/architecture.jpg" alt="FMC3_Go Architecture" width="100%">
+  <img src="docs/architecture.png" alt="FMC3_Go Architecture" width="100%">
 </p>
 
 - **Dual-Model Reasoning & Grounding**: `gemini-4-neon` acts as the high-level code-writing planner over an orthogonal `robot.*` SDK inside an AST-validated Python sandbox (`core/python_sandbox.py`), while `gemini-robotics-er-2-preview` provides fast 2D visual pointing.
@@ -45,7 +45,7 @@ FMC3_Go/
 │   └── memory_tool.py           # Ephemeral per-episode working memory (wiped on reset)
 ├── tests/                       # 13 offline unit test suites + 55-task compliance gate
 └── docs/
-    ├── architecture.jpg         # System architecture diagram
+    ├── architecture.png         # System architecture diagram
     └── OPEN_LOGS.md             # Development & evaluation changelog
 ```
 
